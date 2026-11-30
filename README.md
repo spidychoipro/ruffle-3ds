@@ -15,7 +15,7 @@ Verified by compilation:
 - A `ruffle_3ds.3dsx` cross-compiles with `cargo-3ds`.
 - Host `cargo check` and `cargo fmt --check` pass.
 
-Implemented in the code, but not yet run on hardware or an emulator:
+Implemented in the code; launch-verified on Azahar 2127.0.1, but not visually inspected or run on hardware:
 
 - The app shows a text-based tile grid inspired by the homebrew launcher on the bottom screen and file details on the top screen, reading `.swf` files from `sdmc:/3ds/ruffle/`.
 - Selecting a file reads it from the SD card, parses it with `ruffle_core`, builds a player with null backends, advances frames, and prints loop timing and application memory on the top screen.
@@ -26,7 +26,7 @@ What does **not** work yet:
 - No visible SWF output. The renderer is the upstream `NullRenderer`, so `submit_frame` discards commands.
 - No audio, video decode, filesystem persistence, networking, Stage3D, filters, or PixelBender.
 - No Citro3D renderer. Only `libctru` is linked at this stage.
-- No hardware or emulator result is claimed. Build success is not the same as runtime verification.
+- No hardware result or visual confirmation is claimed. Azahar only proves the `.3dsx` boots and stays alive; build success is not runtime verification.
 - No compatibility claim is made for arbitrary Flash games. AVM2 cannot be turned off through a feature flag.
 
 The first target is New 3DS / New 2DS XL. Older models are not the priority for the first usable renderer.
@@ -52,6 +52,21 @@ Build `ruffle_3ds.3dsx` as described below, copy it to the SD card, then launch 
 ```sh
 3dslink target/armv6k-nintendo-3ds/release/ruffle_3ds.3dsx
 ```
+
+### Azahar emulator
+
+Azahar is the only emulator used for this fork. On Windows its virtual SD card defaults to `%APPDATA%\Azahar\sdmc`. Copy the build there and open the `.3dsx` directly:
+
+```powershell
+$copy = "$env:APPDATA\Azahar\sdmc\3ds"
+New-Item -ItemType Directory -Force -Path "$copy\ruffle" | Out-Null
+Copy-Item target\armv6k-nintendo-3ds\release\ruffle_3ds.3dsx "$copy\ruffle_3ds.3dsx"
+Copy-Item target\armv6k-nintendo-3ds\release\ruffle_3ds.smdh "$copy\ruffle_3ds.smdh"
+Copy-Item frontend-3ds\fixtures\tiny.swf "$copy\ruffle\tiny.swf"
+& 'C:\Program Files\Azahar\azahar.exe' "$copy\ruffle_3ds.3dsx"
+```
+
+A `3dsx` warning in the Azahar log is expected. The window title should become `Azahar ... | ruffle_3ds`.
 
 Controls:
 

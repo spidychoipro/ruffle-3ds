@@ -13,7 +13,7 @@
 - `ruffle_3ds.3dsx`가 `cargo-3ds`로 크로스 컴파일됩니다.
 - 호스트에서 `cargo check`와 `cargo fmt --check`가 통과합니다.
 
-코드에 구현됐지만 실기나 에뮬레이터에서 아직 실행하지 않은 것:
+코드에 구현됐고 Azahar 2127.0.1에서 실행 확인했지만, 화면 확인과 실기 검증은 아직 안 한 것:
 
 - 앱이 하단 화면에 홈브루 런처에서 영감을 받은 텍스트 타일 격자를, 상단 화면에 파일 정보를 표시하면서 `sdmc:/3ds/ruffle/`의 `.swf` 파일을 고를 수 있게 합니다.
 - 파일을 고르면 SD 카드에서 읽어 `ruffle_core`로 파싱하고 null 백엔드 플레이어를 만든 뒤 프레임을 진행합니다. 루프 시간과 애플리케이션 메모리를 상단 화면에 출력합니다.
@@ -24,7 +24,7 @@
 - 화면에 SWF가 그려지지 않습니다. 렌더러가 `NullRenderer`라서 렌더 명령을 버립니다.
 - 오디오, 비디오 디코딩, 저장, 네트워크, Stage3D, 필터, PixelBender는 없습니다.
 - Citro3D는 아직 없습니다. 현재는 `libctru`만 링크합니다.
-- 컴파일 성공을 하드웨어 동작으로 주장하지 않습니다. 실기·에뮬레이터 검증 결과는 아직 없습니다.
+- 컴파일 성공을 실기 동작으로 주장하지 않습니다. Azahar에서 `.3dsx`가 부팅되고 창 제목이 뜨는 것까지만 확인했고, 화면 출력과 실기 결과는 없습니다.
 - 임의의 Flash 게임이 동작한다고 보장하지 않습니다. AVM2를 기능 플래그로 끌 수 없습니다.
 
 첫 목표 기기는 New 3DS / New 2DS XL입니다. 구형 모델은 첫 렌더러 단계에서는 우선순위가 낮습니다.
@@ -48,6 +48,21 @@ python frontend-3ds/fixtures/generate_tiny_swf.py
 ```sh
 3dslink target/armv6k-nintendo-3ds/release/ruffle_3ds.3dsx
 ```
+
+### Azahar 에뮬레이터
+
+여기서는 Azahar만 사용합니다. Windows 가상 SD 기본 경로는 `%APPDATA%\Azahar\sdmc`입니다. 빌드 파일을 복사한 뒤 `.3dsx`를 바로 엽니다.
+
+```powershell
+$copy = "$env:APPDATA\Azahar\sdmc\3ds"
+New-Item -ItemType Directory -Force -Path "$copy\ruffle" | Out-Null
+Copy-Item target\armv6k-nintendo-3ds\release\ruffle_3ds.3dsx "$copy\ruffle_3ds.3dsx"
+Copy-Item target\armv6k-nintendo-3ds\release\ruffle_3ds.smdh "$copy\ruffle_3ds.smdh"
+Copy-Item frontend-3ds\fixtures\tiny.swf "$copy\ruffle\tiny.swf"
+& 'C:\Program Files\Azahar\azahar.exe' "$copy\ruffle_3ds.3dsx"
+```
+
+Azahar 로그에 `3dsx` 경고가 나오는 건 정상입니다. 창 제목이 `Azahar ... | ruffle_3ds`로 바뀝니다.
 
 조작:
 
