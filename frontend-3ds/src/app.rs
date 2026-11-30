@@ -13,8 +13,13 @@ use ruffle_core::tag_utils::SwfMovieData;
 use ruffle_core::{FloatDuration, PlayerBuilder, TickMode};
 
 const SWF_DIR: &str = "/3ds/ruffle";
-const LIST_ROWS: usize = 20;
+const GRID_COLS: usize = 3;
+const GRID_ROWS: usize = 4;
+const PAGE_SIZE: usize = GRID_COLS * GRID_ROWS;
+const TILE_INNER_WIDTH: usize = 10;
 const FRAME_MS: f64 = 1000.0 / 60.0;
+const HIGHLIGHT: &str = "\x1b[46;30m";
+const RESET: &str = "\x1b[0m";
 const BUTTONS: &[(KeyPad, GamepadButton)] = &[
     (KeyPad::A, GamepadButton::South),
     (KeyPad::B, GamepadButton::East),
@@ -46,20 +51,21 @@ pub fn run() {
     let apt = Apt::new().expect("failed to initialize APT");
     let mut hid = Hid::new().expect("failed to initialize HID");
     let gfx = Gfx::new().expect("failed to initialize GFX");
-    let console = Console::new(gfx.top_screen.borrow_mut());
+    let top_console = Console::new(gfx.top_screen.borrow_mut());
+    let bottom_console = Console::new(gfx.bottom_screen.borrow_mut());
 
     let mut app = App {
         apt: &apt,
         hid: &mut hid,
         gfx: &gfx,
-        console,
+        top_console,
+        bottom_console,
         files: Vec::new(),
         cursor: 0,
-        scroll: 0,
     };
 
     app.refresh_files();
-    app.draw_menu();
+    app.draw_launcher();
 
     while app.apt.main_loop() {
         app.gfx.wait_for_vblank();
@@ -68,19 +74,31 @@ pub fn run() {
 
         if input.contains(KeyPad::START) {
             break;
-        } else if input.contains(KeyPad::DOWN) {
+        } else if input.contains(KeyPad::RIGHT) {
             app.move_cursor(1);
-            app.draw_menu();
-        } else if input.contains(KeyPad::UP) {
+            app.draw_launcher();
+        } else if input.contains(KeyPad::LEFT) {
             app.move_cursor(-1);
-            app.draw_menu();
+            app.draw_launcher();
+        } else if input.contains(KeyPad::DOWN) {
+            app.move_cursor(GRID_COLS as isize);
+            app.draw_launcher();
+        } else if input.contains(KeyPad::UP) {
+            app.move_cursor(-(GRID_COLS as isize));
+            app.draw_launcher();
+        } else if input.contains(KeyPad::R) {
+            app.change_page(1);
+            app.draw_launcher();
+        } else if input.contains(KeyPad::L | KeyPad::B) {
+            app.change_page(-1);
+            app.draw_launcher();
         } else if input.contains(KeyPad::X) {
             app.refresh_files();
-            app.draw_menu();
+            app.draw_launcher();
         } else if input.contains(KeyPad::A) {
             if let Some(path) = app.selected_path() {
                 app.run_swf(&path);
-                app.draw_menu();
+                app.draw_launcher();
             }
         }
     }
@@ -90,15 +108,14 @@ struct App<'a> {
     apt: &'a Apt,
     hid: &'a mut Hid,
     gfx: &'a Gfx,
-    console: Console<'a>,
+    top_console: Console<'a>,
+    bottom_console: Console<'a>,
     files: Vec<PathBuf>,
     cursor: usize,
-    scroll: usize,
 }
 
 impl App<'_> {
     fn refresh_files(&mut self) {
-        self.console.clear();
         if let Err(error) = fs::create_dir_all(SWF_DIR) {
             println!("Could not create sdmc:{SWF_DIR}: {error}");
         }
@@ -122,7 +139,10 @@ impl App<'_> {
         }
         self.files.sort();
         self.cursor = self.cursor.min(self.files.len().saturating_sub(1));
-        self.scroll = self.scroll.min(self.files.len().saturating_sub(LIST_ROWS));
+    }
+
+    fn page_count(&self) -> usize {
+        self.files.len().div_ceil(PAGE_SIZE).max(1)
     }
 
     fn move_cursor(&mut self, delta: isize) {
@@ -131,44 +151,80 @@ impl App<'_> {
         }
         let next = self.cursor as isize + delta;
         self.cursor = next.clamp(0, self.files.len() as isize - 1) as usize;
-        if self.cursor < self.scroll {
-            self.scroll = self.cursor;
-        } else if self.cursor >= self.scroll + LIST_ROWS {
-            self.scroll = self.cursor + 1 - LIST_ROWS;
+    }
+
+    fn change_page(&mut self, delta: isize) {
+        if self.files.is_empty() {
+            return;
         }
+        let page = self.cursor / PAGE_SIZE;
+        let next = (page as isize + delta).clamp(0, self.page_count() as isize - 1) as usize;
+        self.cursor = (next * PAGE_SIZE).min(self.files.len() - 1);
     }
 
     fn selected_path(&self) -> Option<PathBuf> {
         self.files.get(self.cursor).cloned()
     }
 
-    fn draw_menu(&mut self) {
-        self.console.select();
-        self.console.clear();
-        println!("Ruffle 3DS - null backend milestone");
-        println!("sdmc:{SWF_DIR} - {} SWF file(s)", self.files.len());
+    fn draw_launcher(&mut self) {
+        let page = self.cursor / PAGE_SIZE;
+        let page_start = page * PAGE_SIZE;
+
+        self.bottom_console.select();
+        self.bottom_console.clear();
+        println!(" Ruffle 3DS - SWF launcher");
+        println!(" sdmc:{SWF_DIR}   page {}/{}", page + 1, self.page_count());
         println!();
 
-        if self.files.is_empty() {
-            println!("Copy a .swf into sdmc:{SWF_DIR}, then press X.");
-        } else {
-            for (index, path) in self
-                .files
-                .iter()
-                .enumerate()
-                .skip(self.scroll)
-                .take(LIST_ROWS)
-            {
-                let marker = if index == self.cursor { '>' } else { ' ' };
-                println!(
-                    "{marker} {}",
-                    path.file_name().unwrap_or_default().to_string_lossy()
-                );
+        for row in 0..GRID_ROWS {
+            let mut line = String::new();
+            for col in 0..GRID_COLS {
+                let index = page_start + row * GRID_COLS + col;
+                let tile = self
+                    .files
+                    .get(index)
+                    .map_or_else(|| empty_tile(), |path| tile_label(&path.to_string_lossy()));
+                if index == self.cursor {
+                    line.push_str(HIGHLIGHT);
+                    line.push_str(&tile);
+                    line.push_str(RESET);
+                } else {
+                    line.push_str(&tile);
+                }
             }
+            println!("{line}");
         }
 
         println!();
-        println!("Up/Down: select  A: run  X: refresh  Start: exit");
+        println!(" {} SWF file(s)", self.files.len());
+        println!(" A launch   B/L prev   R next   X refresh");
+        println!(" D-Pad select   START exit");
+
+        self.draw_details();
+    }
+
+    fn draw_details(&mut self) {
+        self.top_console.select();
+        self.top_console.clear();
+        println!("Ruffle 3DS");
+        println!("==========");
+        println!();
+
+        if let Some(path) = self.files.get(self.cursor) {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let size = fs::metadata(path).map_or(0, |metadata| metadata.len());
+            println!("Selected: {name}");
+            println!("Path: sdmc:{SWF_DIR}/{name}");
+            println!("Size: {size} bytes");
+            println!();
+            println!("{}", self.describe_swf(path));
+        } else {
+            println!("No SWF files found.");
+            println!("Copy .swf files to sdmc:{SWF_DIR}");
+            println!("and press X to refresh.");
+        }
+
+        println!();
         println!(
             "Application memory: {} KiB free of {} KiB",
             MemRegion::Application.free() / 1024,
@@ -176,9 +232,37 @@ impl App<'_> {
         );
     }
 
+    fn describe_swf(&self, path: &Path) -> String {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) => return format!("Could not read header: {error}"),
+        };
+        let buf = match swf::read::decompress_swf(&bytes[..]) {
+            Ok(buf) => buf,
+            Err(error) => return format!("Could not parse header: {error}"),
+        };
+        let header = buf.header;
+        let width = header.stage_size().width().to_pixels();
+        let height = header.stage_size().height().to_pixels();
+        let script = if header.is_action_script_3() {
+            "AS3"
+        } else {
+            "AS1/2"
+        };
+        format!(
+            "SWF {} | {:.0}x{:.0} | {:.1} fps | {} frame(s) | {}",
+            header.version(),
+            width,
+            height,
+            header.frame_rate().to_f64(),
+            header.num_frames(),
+            script
+        )
+    }
+
     fn run_swf(&mut self, path: &Path) {
-        self.console.select();
-        self.console.clear();
+        self.top_console.select();
+        self.top_console.clear();
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         println!("Loading {name}...");
 
@@ -260,6 +344,7 @@ impl App<'_> {
     }
 
     fn wait_for_button(&mut self, message: &str) {
+        self.top_console.select();
         println!("{message}");
         loop {
             if !self.apt.main_loop() {
@@ -273,6 +358,20 @@ impl App<'_> {
             }
         }
     }
+}
+
+fn tile_label(name: &str) -> String {
+    let count = name.chars().count();
+    let mut label: String = name.chars().take(TILE_INNER_WIDTH).collect();
+    if count > TILE_INNER_WIDTH {
+        label.pop();
+        label.push('~');
+    }
+    format!("[{label:width$}]", width = TILE_INNER_WIDTH)
+}
+
+fn empty_tile() -> String {
+    format!("[{:width$}]", "", width = TILE_INNER_WIDTH)
 }
 
 fn gamepad_mapping() -> HashMap<GamepadButton, KeyCode> {

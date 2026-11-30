@@ -15,8 +15,8 @@ Verificado por compilação:
 
 Implementado no código, mas ainda não executado em console nem emulador:
 
-- O app mostra na tela de cima os arquivos `.swf` de `sdmc:/3ds/ruffle/`.
-- Ao escolher um arquivo, ele lê da SD, analisa com `ruffle_core`, cria um player com backends nulos, avança quadros e mostra tempo de loop e memória da aplicação.
+- O app mostra uma grade de blocos de texto inspirada no homebrew launcher na tela de baixo e os detalhes do arquivo na tela de cima, para escolher `.swf` de `sdmc:/3ds/ruffle/`.
+- Ao escolher um arquivo, ele lê da SD, analisa com `ruffle_core`, cria um player com backends nulos, avança quadros e mostra tempo de loop e memória da aplicação na tela de cima.
 - O parser, a linha do tempo, ActionScript e as abstrações de backend são as do código original.
 
 Ainda não funciona:
@@ -53,7 +53,8 @@ Controles:
 
 - D-pad / Circle Pad: mover a seleção
 - A: executar o SWF selecionado
-- B: sair da execução e voltar à lista
+- B / L: página anterior; B também volta da execução
+- R: página seguinte
 - X: atualizar a lista
 - START: sair
 
