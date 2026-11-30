@@ -4896,6 +4896,7 @@ dependencies = [
  "pthread-3ds",
  "ruffle_core",
  "shim-3ds",
+ "swf 0.4.0",
 ]
 
 [[package]]

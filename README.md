@@ -17,8 +17,8 @@ Verified by compilation:
 
 Implemented in the code, but not yet run on hardware or an emulator:
 
-- The app opens on the top screen and lists `.swf` files from `sdmc:/3ds/ruffle/`.
-- Selecting a file reads it from the SD card, parses it with `ruffle_core`, builds a player with null backends, advances frames, and prints loop timing and application memory.
+- The app shows a text-based tile grid inspired by the homebrew launcher on the bottom screen and file details on the top screen, reading `.swf` files from `sdmc:/3ds/ruffle/`.
+- Selecting a file reads it from the SD card, parses it with `ruffle_core`, builds a player with null backends, advances frames, and prints loop timing and application memory on the top screen.
 - The upstream parser, timeline, ActionScript, and backend abstractions are reused with no broad changes to `core`.
 
 What does **not** work yet:
@@ -57,7 +57,8 @@ Controls:
 
 - D-Pad / Circle Pad: move the selection
 - A: run the selected SWF
-- B: return from a run
+- B / L: previous page; B also returns from a run
+- R: next page
 - X: refresh the SWF list
 - START: exit
 
