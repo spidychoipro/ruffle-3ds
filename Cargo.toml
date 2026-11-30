@@ -8,6 +8,7 @@ members = [
     "flv",
     "web",
     "web/packages/extension/safari",
+    "frontend-3ds",
     "wstr",
     "scanner",
 
@@ -121,6 +122,12 @@ tracing-wasm = "0.2.1"
 rascal = "0.3.5"
 swfasm = "0.3.0"
 jpegxr = { git = "https://github.com/ruffle-rs/jpegxr", rev = "86cc1749d493288f53d7290ac3eb7082c475b5d9" }
+
+# ctru-sys 0.5.0 generates empty bindings when devkitPro paths contain Windows
+# separators. This local patch normalizes those paths without changing Ruffle
+# or ctru-rs itself.
+[patch."https://github.com/rust3ds/ctru-rs"]
+ctru-sys = { path = "frontend-3ds/vendored/ctru-sys" }
 
 [workspace.lints.rust]
 # Clippy nightly often adds new/buggy lints that we want to ignore.

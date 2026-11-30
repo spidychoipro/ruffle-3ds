@@ -1,0 +1,21 @@
+[package]
+name = "ruffle_3ds"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository = "https://github.com/spidychoipro/ruffle-3ds"
+publish = false
+
+[lints]
+workspace = true
+
+[target.'cfg(target_os = "horizon")'.dependencies]
+ctru-rs = { git = "https://github.com/rust3ds/ctru-rs" }
+shim-3ds = { git = "https://github.com/rust3ds/shim-3ds" }
+pthread-3ds = { git = "https://github.com/rust3ds/pthread-3ds" }
+ruffle_core = { path = "../core", default-features = false }
+
+[package.metadata.cargo-3ds]
+romfs_dir = "romfs"
