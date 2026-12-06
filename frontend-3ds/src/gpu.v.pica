@@ -1,0 +1,26 @@
+.fvec projection[4]
+.fvec model[2]
+.constf constants(0.0, 1.0, 0.00392156862745098, 0.0)
+.out outpos position
+.out outcolor color
+.out outtex texcoord0
+.proc main
+    ; v0 is the *local* vertex position. model[0]=(a,c,tx), model[1]=(b,d,ty),
+    ; and (v0.x, v0.y, 1.0) dotted with each row gives the transformed
+    ; viewport position, so the CPU never touches per-vertex transforms.
+    mov r2.xy, v0
+    mov r2.z, constants.y
+    mov r2.w, constants.x
+    dp3 r0.x, model[0], r2
+    dp3 r0.y, model[1], r2
+    mov r0.z, constants.x
+    mov r0.w, constants.y
+    dp4 outpos.x, projection[0], r0
+    dp4 outpos.y, projection[1], r0
+    dp4 outpos.z, projection[2], r0
+    dp4 outpos.w, projection[3], r0
+    mov r1, v1
+    mul outcolor, constants.z, r1
+    mov outtex.xy, v2
+    end
+.end

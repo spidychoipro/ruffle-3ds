@@ -8,28 +8,14 @@ Bug reports and requests go to the [Issues tab](https://github.com/spidychoipro/
 
 ## Status
 
-This fork is at the **core-integration milestone**, not a playable Flash port.
+The experimental frontend now draws SWFs with a Citro3D vector path and a software
+fallback. It has a native-size Unicode file browser, touch/mouse input, and button
+mapping. Normal startup opens the file browser. Full Flash compatibility, audio,
+video, and persistent game saves are not implemented.
 
-Verified by compilation:
-
-- A `ruffle_3ds.3dsx` cross-compiles with `cargo-3ds`.
-- Host `cargo check` and `cargo fmt --check` pass.
-
-Implemented in the code; launch-verified on Azahar 2127.0.1, but not visually inspected or run on hardware:
-
-- The app shows a text-based tile grid inspired by the homebrew launcher on the bottom screen and file details on the top screen, reading `.swf` files from `sdmc:/3ds/ruffle/`.
-- Selecting a file reads it from the SD card, parses it with `ruffle_core`, builds a player with null backends, advances frames, and prints loop timing and application memory on the top screen.
-- The upstream parser, timeline, ActionScript, and backend abstractions are reused with no broad changes to `core`.
-
-What does **not** work yet:
-
-- No visible SWF output. The renderer is the upstream `NullRenderer`, so `submit_frame` discards commands.
-- No audio, video decode, filesystem persistence, networking, Stage3D, filters, or PixelBender.
-- No Citro3D renderer. Only `libctru` is linked at this stage.
-- No hardware result or visual confirmation is claimed. Azahar only proves the `.3dsx` boots and stays alive; build success is not runtime verification.
-- No compatibility claim is made for arbitrary Flash games. AVM2 cannot be turned off through a feature flag.
-
-The first target is New 3DS / New 2DS XL. Older models are not the priority for the first usable renderer.
+See [the frontend README](frontend-3ds/README.md) for current limitations,
+reproducible CIA packaging, controls, diagnostics and verification results.
+Azahar measurements are not real-hardware validation.
 
 ## Install and run
 
@@ -68,14 +54,9 @@ Copy-Item frontend-3ds\fixtures\tiny.swf "$copy\ruffle\tiny.swf"
 
 A `3dsx` warning in the Azahar log is expected. The window title should become `Azahar ... | ruffle_3ds`.
 
-Controls:
-
-- D-Pad / Circle Pad: move the selection
-- A: run the selected SWF
-- B / L: previous page; B also returns from a run
-- R: next page
-- X: refresh the SWF list
-- START: exit
+Controls and diagnostic flags are documented in
+[the frontend README](frontend-3ds/README.md). An `auto` file is honored only with
+the explicit `dev` flag; normal startup always shows the browser.
 
 ## Building
 
@@ -132,7 +113,7 @@ cargo fmt --all -- --check
 
 ## Repository layout
 
-- `frontend-3ds` - native 3DS frontend, SD-card browser, null backends, and vendored `ctru-sys` patch
+- `frontend-3ds` - native 3DS frontend, SD-card browser, render backends, and vendored `ctru-sys` patch
 - `core` - upstream Ruffle core, parser, timeline, ActionScript, and player state
 - `render` - upstream render traits and null backend
 - `video` - upstream video traits and null backend

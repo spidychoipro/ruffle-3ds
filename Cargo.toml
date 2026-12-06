@@ -171,7 +171,7 @@ opt-level = 0
 panic = "unwind"
 
 [profile.release]
-panic = "abort"
+panic = "unwind"
 
 [profile.dist]
 inherits = "release"

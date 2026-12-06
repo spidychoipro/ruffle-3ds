@@ -1,5 +1,20 @@
 #[cfg(target_os = "horizon")]
+mod texture_pixels;
+
+#[cfg(target_os = "horizon")]
+mod gpu_commands;
+
+#[cfg(target_os = "horizon")]
+mod pointer_input;
+
+#[cfg(target_os = "horizon")]
 mod app;
+
+#[cfg(target_os = "horizon")]
+mod renderer;
+
+#[cfg(target_os = "horizon")]
+mod ui_text;
 
 #[cfg(target_os = "horizon")]
 fn main() {
