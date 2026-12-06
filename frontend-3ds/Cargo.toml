@@ -12,7 +12,10 @@ publish = false
 workspace = true
 
 [target.'cfg(target_os = "horizon")'.dependencies]
+ab_glyph = { version = "0.2", default-features = false, features = ["libm"] }
 ctru-rs = { git = "https://github.com/rust3ds/ctru-rs" }
+ctru-sys = { git = "https://github.com/rust3ds/ctru-rs" }
+ruffle_render = { path = "../render", features = ["tessellator"] }
 shim-3ds = { git = "https://github.com/rust3ds/shim-3ds" }
 pthread-3ds = { git = "https://github.com/rust3ds/pthread-3ds" }
 ruffle_core = { path = "../core", default-features = false }
@@ -20,3 +23,8 @@ swf = { path = "../swf" }
 
 [package.metadata.cargo-3ds]
 romfs_dir = "romfs"
+icon_path = "dist/icon.png"
+description = "Ruffle 3DS (unofficial port)"
+
+[features]
+pointer-test = []

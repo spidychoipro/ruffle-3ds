@@ -18,6 +18,10 @@ pub struct ShapeTessellator {
     lyon_mesh: VertexBuffers<Vertex, u32>,
     mask_index_count: Option<u32>,
     is_stroke: bool,
+    /// Multiplies lyon's default curve tolerance. `1.0` keeps stock quality;
+    /// backends with a small screen and a slow CPU can raise it to trade a
+    /// little curve smoothness for far fewer triangles.
+    tolerance_scale: f32,
 }
 
 const TESSELLATION_EPSILON: f32 = 0.0000001;
@@ -32,7 +36,17 @@ impl ShapeTessellator {
             lyon_mesh: VertexBuffers::new(),
             mask_index_count: None,
             is_stroke: false,
+            tolerance_scale: 1.0,
         }
+    }
+
+    /// Create a tessellator that loosens (larger) or tightens (smaller) lyon's
+    /// default curve tolerance. Affects triangle count roughly as
+    /// `1/sqrt(tolerance)`, so this is the main vertex-budget knob for a
+    /// software-transformed backend.
+    pub fn with_tolerance_scale(mut self, scale: f32) -> Self {
+        self.tolerance_scale = scale;
+        self
     }
 
     #[instrument(level = "debug", skip_all)]
@@ -165,7 +179,7 @@ impl ShapeTessellator {
             let result = match path {
                 DrawPath::Fill { winding_rule, .. } => {
                     // Larger scales require more precise tessellation to avoid artifacts
-                    let tolerance = FillOptions::DEFAULT_TOLERANCE / scale;
+                    let tolerance = FillOptions::DEFAULT_TOLERANCE * self.tolerance_scale / scale;
                     self.fill_tess.tessellate_path(
                         &lyon_path,
                         &FillOptions::default()
@@ -186,7 +200,7 @@ impl ShapeTessellator {
                     let width = width.max(min_screen_width);
 
                     // Larger scales require more precise tessellation to avoid artifacts
-                    let tolerance = StrokeOptions::DEFAULT_TOLERANCE / scale;
+                    let tolerance = StrokeOptions::DEFAULT_TOLERANCE * self.tolerance_scale / scale;
                     let mut stroke_options = StrokeOptions::default()
                         .with_line_width(width)
                         .with_tolerance(tolerance)

@@ -2088,7 +2088,6 @@ impl Player {
                 use_bitmap_cache: true,
                 stage,
             };
-
             stage.render_viewport(&mut render_context);
 
             #[cfg(feature = "egui")]
