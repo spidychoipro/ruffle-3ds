@@ -1,8 +1,13 @@
 param([switch]$SkipBuild)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
-if (-not $env:DEVKITPRO) { $env:DEVKITPRO = 'C:/devkitPro' }
-if (-not $env:DEVKITARM) { $env:DEVKITARM = Join-Path $env:DEVKITPRO 'devkitARM' }
+# devkitPro's MSYS shell exports /opt/devkitpro, which PowerShell can't use.
+if (-not $env:DEVKITPRO -or -not (Test-Path (Join-Path $env:DEVKITPRO 'tools/bin/makerom.exe'))) {
+    $env:DEVKITPRO = 'C:/devkitPro'
+}
+if (-not $env:DEVKITARM -or -not (Test-Path (Join-Path $env:DEVKITARM 'bin/arm-none-eabi-gcc.exe'))) {
+    $env:DEVKITARM = Join-Path $env:DEVKITPRO 'devkitARM'
+}
 $env:PATH = (Join-Path $env:DEVKITARM 'bin') + ';' + (Join-Path $env:DEVKITPRO 'tools/bin') + ';' + $env:PATH
 $release = Join-Path $repo 'target/armv6k-nintendo-3ds/release'
 $dist = Join-Path $PSScriptRoot 'dist'
@@ -23,14 +28,10 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'SMDH generation failed' }
     & (Join-Path $tools 'bannertool.exe') makebanner -i (Join-Path $dist 'banner.png') -a (Join-Path $dist 'silence.wav') -o (Join-Path $dist 'banner.bnr')
     if ($LASTEXITCODE -ne 0) { throw 'Banner generation failed' }
-# Patch generated RSF to unlock New 3DS 124MB RAM instead of 64MB Legacy limit
-$genRsf = "C:\Users\swpar\Projects\ruffle\target\armv6k-nintendo-3ds\release\ruffle_3ds.generated.rsf"
-if (Test-Path $genRsf) {
-    (Get-Content $genRsf -Raw) -replace 'SystemModeExt\s*:\s*Legacy', 'SystemModeExt                 : 124MB' | Set-Content $genRsf -Encoding UTF8
-    Write-Host "[OK] RSF 메모리 한도를 Legacy(64MB) -> 124MB로 확장했습니다." -ForegroundColor Green
-}
-    # makerom builds the complete IVFC container from a directory. The devkitPro
-    # mkromfs3ds output is only its inner level, not a valid -romfs input.
+    # dist/ruffle_3ds.rsf already asks for New3DS 124MB + 804MHz, so just append
+    # the RomFs section below. makerom builds the complete IVFC container from
+    # a directory; devkitPro's mkromfs3ds output is only its inner level, not a
+    # valid -romfs input.
     $romfsDir = (Join-Path $PSScriptRoot 'romfs').Replace('\', '/')
     $runtimeRsf = Join-Path $release 'ruffle_3ds.generated.rsf'
     $settings = Get-Content -LiteralPath (Join-Path $dist 'ruffle_3ds.rsf') -Raw
