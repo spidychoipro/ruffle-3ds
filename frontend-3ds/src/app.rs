@@ -831,7 +831,7 @@ impl<'a> App<'a> {
 
         let cursor: Cursor = Arc::new(Mutex::new(None));
         let presents = Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let player = PlayerBuilder::new()
+        let mut builder = PlayerBuilder::new()
             .with_movie(movie)
             .with_log(FileLogBackend)
             .with_locale(DeterministicLocaleBackend::default())
@@ -847,8 +847,17 @@ impl<'a> App<'a> {
             .with_viewport_dimensions(VIEW_W as u32, VIEW_H as u32, 1.0)
             .with_gamepad_button_mapping(gamepad_mapping())
             .with_tick_mode(TickMode::ConstantRate)
-            .with_autoplay(true)
-            .build();
+            .with_autoplay(true);
+        match crate::audio::NdspAudioBackend::new() {
+            Ok(audio) => {
+                rlog!("audio: ndsp backend attached");
+                builder = builder.with_audio(audio);
+            }
+            Err(rc) => {
+                rlog!("audio: ndsp unavailable (rc=0x{rc:08x}), running silent");
+            }
+        }
+        let player = builder.build();
 
         rlog!(
             "Parsed {} bytes; entering adaptive GPU/software rendering loop.",

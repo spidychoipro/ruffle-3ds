@@ -18,7 +18,7 @@ ctru-sys = { git = "https://github.com/rust3ds/ctru-rs" }
 ruffle_render = { path = "../render", features = ["tessellator"] }
 shim-3ds = { git = "https://github.com/rust3ds/shim-3ds" }
 pthread-3ds = { git = "https://github.com/rust3ds/pthread-3ds" }
-ruffle_core = { path = "../core", default-features = false }
+ruffle_core = { path = "../core", default-features = false, features = ["audio", "mp3"] }
 swf = { path = "../swf" }
 
 [package.metadata.cargo-3ds]

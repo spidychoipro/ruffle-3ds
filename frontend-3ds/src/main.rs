@@ -8,6 +8,9 @@ mod gpu_commands;
 mod pointer_input;
 
 #[cfg(target_os = "horizon")]
+mod audio;
+
+#[cfg(target_os = "horizon")]
 mod app;
 
 #[cfg(target_os = "horizon")]
