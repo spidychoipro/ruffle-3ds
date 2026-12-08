@@ -1050,19 +1050,19 @@ impl FramebufferRenderer {
                 }
                 ruffle_render::commands::Command::PushMask => {
                     self.frame_stats.mask_push += 1;
-                    self.frame_stats.bump_unsupported_command("PushMask");
+                    mask_push();
                 }
                 ruffle_render::commands::Command::ActivateMask => {
                     self.frame_stats.mask_activate += 1;
-                    self.frame_stats.bump_unsupported_command("ActivateMask");
+                    mask_activate();
                 }
                 ruffle_render::commands::Command::DeactivateMask => {
                     self.frame_stats.mask_deactivate += 1;
-                    self.frame_stats.bump_unsupported_command("DeactivateMask");
+                    mask_deactivate();
                 }
                 ruffle_render::commands::Command::PopMask => {
                     self.frame_stats.mask_pop += 1;
-                    self.frame_stats.bump_unsupported_command("PopMask");
+                    mask_pop();
                 }
                 ruffle_render::commands::Command::Blend(commands, blend_mode) => {
                     self.frame_stats.blend += 1;
@@ -1392,9 +1392,98 @@ fn buf_len_for(fb: TopFb) -> usize {
     fb.stride_bytes.saturating_mul(fb.height)
 }
 
+struct SwMaskState {
+    buf: Vec<u8>,
+    depth: u8,
+    writing: bool,
+    active_bits: u8,
+}
+
+impl SwMaskState {
+    fn new() -> Self {
+        Self {
+            buf: vec![0u8; TOP_W * TOP_H],
+            depth: 0,
+            writing: false,
+            active_bits: 0,
+        }
+    }
+}
+
+std::thread_local! {
+    static SW_MASK: std::cell::RefCell<SwMaskState> = std::cell::RefCell::new(SwMaskState::new());
+}
+
+fn mask_push() {
+    SW_MASK.with(|m| {
+        let mut s = m.borrow_mut();
+        if s.depth < 8 {
+            let bit = 1u8 << s.depth;
+            for b in s.buf.iter_mut() {
+                *b &= !bit;
+            }
+            s.depth += 1;
+            s.writing = true;
+        }
+    });
+}
+
+fn mask_activate() {
+    SW_MASK.with(|m| {
+        let mut s = m.borrow_mut();
+        s.writing = false;
+        if s.depth > 0 && s.depth <= 8 {
+            s.active_bits |= 1u8 << (s.depth - 1);
+        }
+    });
+}
+
+fn mask_deactivate() {
+    SW_MASK.with(|m| {
+        let mut s = m.borrow_mut();
+        s.writing = false;
+        if s.depth > 0 && s.depth <= 8 {
+            s.active_bits &= !(1u8 << (s.depth - 1));
+        }
+    });
+}
+
+fn mask_pop() {
+    SW_MASK.with(|m| {
+        let mut s = m.borrow_mut();
+        s.writing = false;
+        if s.depth > 0 {
+            s.depth -= 1;
+            let bit = 1u8 << s.depth;
+            s.active_bits &= !bit;
+            for b in s.buf.iter_mut() {
+                *b &= !bit;
+            }
+        }
+    });
+}
+
 #[inline(always)]
 fn write_screen_pixel(fb: TopFb, buf: &mut [u8], x: usize, y: usize, color: Color) {
     if color.a == 0 || x >= TOP_W || y >= TOP_H {
+        return;
+    }
+    let blocked = SW_MASK.with(|m| {
+        let mut s = m.borrow_mut();
+        if s.writing {
+            if s.depth > 0 && s.depth <= 8 {
+                let bit = 1u8 << (s.depth - 1);
+                s.buf[y * TOP_W + x] |= bit;
+            }
+            return true;
+        }
+        if s.active_bits != 0 {
+            let v = s.buf[y * TOP_W + x];
+            return (v & s.active_bits) != s.active_bits;
+        }
+        false
+    });
+    if blocked {
         return;
     }
     let fb_x = fb.width - 1 - y;

@@ -1,55 +1,55 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
+use ruffle_core::FloatDuration;
 use ruffle_core::backend::audio::{
     AudioBackend, AudioMixer, DecodeError, RegisterError, SoundHandle, SoundInstanceHandle,
-    SoundStreamInfo, SoundTransform, swf,
+    SoundStreamInfo, SoundTransform, Substream, swf,
 };
-use ruffle_core::impl_audio_mixer_backend;
 
-// 22050 Hz stereo keeps CPU cost down and matches most SWF content here.
 const SAMPLE_RATE: u32 = 22_050;
 const CHANNELS: u8 = 2;
-// ~93ms per buffer: enough headroom to avoid underruns without adding much latency.
-const FRAMES_PER_BUF: usize = 2048;
+const RING_FRAMES: usize = 22_050; // 1.0s planar stereo ring buffer
+const CHUNK_FRAMES: usize = 512;   // ~23ms refill chunk
+const TARGET_AHEAD_FRAMES: usize = 4096; // ~185ms lead
 
-const NDSP_OUTPUT_STEREO: u32 = 1;
-const NDSP_INTERP_LINEAR: u32 = 1;
-const NDSP_FORMAT_STEREO_PCM16: u16 = 6; // NDSP_CHANNELS(2) | NDSP_ENCODING(PCM16)<<2
-const NDSP_WBUF_DONE: u8 = 3;
+// CSND hardware channel 8 (Left) & 9 (Right)
+const CSND_CH_L: u32 = 8;
+const CSND_CH_R: u32 = 9;
+const SOUND_CHANNEL_8: u32 = 1 << 8;
+const SOUND_CHANNEL_9: u32 = 1 << 9;
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct NdspAdpcmData {
-    index: u16,
-    history0: i16,
-    history1: i16,
-}
+// libctru <3ds/services/csnd.h> flags
+const SOUND_FORMAT_16BIT: u32 = 1 << 12;
+const SOUND_REPEAT: u32 = 1 << 10;
+const SOUND_LINEAR_INTERP: u32 = 1 << 6;
+const SOUND_ENABLE: u32 = 1 << 15;
 
-#[repr(C)]
-struct NdspWaveBuf {
-    data_vaddr: *mut core::ffi::c_void,
-    nsamples: u32,
-    adpcm_data: *mut NdspAdpcmData,
-    offset: u32, // used for capture
-    looping: bool,
-    status: u8,
-    sequence_id: u16,
-    next: *mut NdspWaveBuf,
+#[inline]
+fn csnd_vol(lvol: f32, rvol: f32) -> u32 {
+    let l = (lvol.clamp(0.0, 1.0) * 32768.0) as u32;
+    let r = (rvol.clamp(0.0, 1.0) * 32768.0) as u32;
+    l | (r << 16)
 }
 
 unsafe extern "C" {
-    fn ndspInit() -> i32;
-    fn ndspExit();
-    fn ndspSetOutputMode(mode: u32);
-    fn ndspChnReset(id: i32);
-    fn ndspChnSetInterp(id: i32, interp_type: u32);
-    fn ndspChnSetFormat(id: i32, format: u16);
-    fn ndspChnSetRate(id: i32, rate: f32);
-    fn ndspChnSetMix(id: i32, mix: *mut f32);
-    fn ndspChnWaveBufClear(id: i32);
-    fn ndspChnWaveBufAdd(id: i32, buf: *mut NdspWaveBuf);
+    fn csndInit() -> i32;
+    fn csndExit();
+    fn csndPlaySound(
+        channel: i32,
+        flags: u32,
+        sample_rate: u32,
+        vol: f32,
+        pan: f32,
+        data0: *mut core::ffi::c_void,
+        data1: *mut core::ffi::c_void,
+        size: u32,
+    ) -> i32;
+    fn CSND_SetPlayState(channel: u32, value: u32);
+    fn CSND_SetVol(channel: u32, chn_volumes: u32, cap_volumes: u32);
+    fn CSND_UpdateInfo(wait_done: bool) -> i32;
 }
 
 fn log(msg: &str) {
@@ -63,19 +63,35 @@ fn log(msg: &str) {
         });
 }
 
-struct NdspGuard;
-impl Drop for NdspGuard {
+static REGISTER_CALLS: AtomicU32 = AtomicU32::new(0);
+static REGISTER_MP3_CALLS: AtomicU32 = AtomicU32::new(0);
+static START_CALLS: AtomicU32 = AtomicU32::new(0);
+static START_ERRORS: AtomicU32 = AtomicU32::new(0);
+static STREAM_CALLS: AtomicU32 = AtomicU32::new(0);
+static SUBSTREAM_CALLS: AtomicU32 = AtomicU32::new(0);
+static STOP_ALL_CALLS: AtomicU32 = AtomicU32::new(0);
+static TRANSFORM_CALLS: AtomicU32 = AtomicU32::new(0);
+
+fn should_log(counter: &AtomicU32, every: u32) -> bool {
+    const HEAD: u32 = 40;
+    let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    n <= HEAD || n % every == 0
+}
+
+struct CsndGuard;
+impl Drop for CsndGuard {
     fn drop(&mut self) {
         unsafe {
-            ndspChnWaveBufClear(0);
-            ndspChnReset(0);
-            ndspExit();
+            CSND_SetPlayState(CSND_CH_L, 0);
+            CSND_SetPlayState(CSND_CH_R, 0);
+            let _ = CSND_UpdateInfo(true);
+            csndExit();
         }
     }
 }
 
 pub struct NdspAudioBackend {
-    _guard: NdspGuard,
+    _guard: CsndGuard,
     mixer: AudioMixer,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -83,27 +99,10 @@ pub struct NdspAudioBackend {
 
 impl NdspAudioBackend {
     pub fn new() -> Result<Self, i32> {
-        let rc = unsafe { ndspInit() };
-        if rc != 0 {
+        let rc = unsafe { csndInit() };
+        if rc < 0 {
+            log(&format!("audio: csndInit failed rc={rc:#x}"));
             return Err(rc);
-        }
-
-        unsafe {
-            ndspSetOutputMode(NDSP_OUTPUT_STEREO);
-            ndspChnReset(0);
-            ndspChnSetInterp(0, NDSP_INTERP_LINEAR);
-            ndspChnSetRate(0, SAMPLE_RATE as f32);
-            ndspChnSetFormat(0, NDSP_FORMAT_STEREO_PCM16);
-            // Stereo: front L full on left, front R full on right.
-            let mut mix = [0.0f32; 12];
-            mix[0] = 1.0; // front left
-            mix[1] = 1.0; // front right
-            // aux0/aux1 mirrors (some setups read them)
-            mix[4] = 1.0;
-            mix[5] = 1.0;
-            mix[8] = 1.0;
-            mix[9] = 1.0;
-            ndspChnSetMix(0, mix.as_mut_ptr());
         }
 
         let mixer = AudioMixer::new(CHANNELS, SAMPLE_RATE);
@@ -117,16 +116,16 @@ impl NdspAudioBackend {
             .ok();
 
         if thread.is_none() {
-            log("audio: failed to spawn mixer thread, running silent");
+            log("audio: failed to spawn csnd mixer thread, running silent");
         } else {
             log(&format!(
-                "audio: ndsp ready ({} Hz, stereo, {} frames/buf)",
-                SAMPLE_RATE, FRAMES_PER_BUF
+                "audio: csnd planar stereo ring ready ({} Hz, {} frames)",
+                SAMPLE_RATE, RING_FRAMES
             ));
         }
 
         Ok(Self {
-            _guard: NdspGuard,
+            _guard: CsndGuard,
             mixer,
             stop,
             thread,
@@ -140,105 +139,316 @@ impl Drop for NdspAudioBackend {
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
-        // NdspGuard drops after thread is gone.
     }
 }
 
 impl AudioBackend for NdspAudioBackend {
-    impl_audio_mixer_backend!(mixer);
-
     fn play(&mut self) {}
+    fn pause(&mut self) {}
 
-    fn pause(&mut self) {
-        // Mixer keeps state; ndsp keeps playing buffers we've queued.
-        // A full pause would need channel pause + draining; keep simple.
+    fn register_sound(&mut self, swf_sound: &swf::Sound) -> Result<SoundHandle, RegisterError> {
+        let result = self.mixer.register_sound(swf_sound);
+        if should_log(&REGISTER_CALLS, 50) || result.is_err() {
+            let f = &swf_sound.format;
+            let body = format!(
+                "id={} comp={:?} rate={} stereo={} len={}",
+                swf_sound.id,
+                f.compression,
+                f.sample_rate,
+                f.is_stereo,
+                swf_sound.data.len()
+            );
+            match &result {
+                Ok(_) => log(&format!("audio: register_sound {body} ok")),
+                Err(e) => log(&format!("audio: register_sound {body} ERR {e:?}")),
+            }
+        }
+        result
+    }
+
+    fn register_mp3(&mut self, data: &[u8]) -> Result<SoundHandle, DecodeError> {
+        let result = self.mixer.register_mp3(data);
+        if should_log(&REGISTER_MP3_CALLS, 50) || result.is_err() {
+            match &result {
+                Ok(_) => log(&format!("audio: register_mp3 len={} ok", data.len())),
+                Err(e) => log(&format!("audio: register_mp3 len={} ERR {e}", data.len())),
+            }
+        }
+        result
+    }
+
+    fn start_sound(
+        &mut self,
+        sound_handle: SoundHandle,
+        settings: &swf::SoundInfo,
+    ) -> Result<SoundInstanceHandle, DecodeError> {
+        let result = self.mixer.start_sound(sound_handle, settings);
+        if result.is_err() {
+            START_ERRORS.fetch_add(1, Ordering::Relaxed);
+        }
+        if should_log(&START_CALLS, 25) || result.is_err() {
+            let body = format!(
+                "loops={} in={:?} out={:?} env={} errors={}",
+                settings.num_loops,
+                settings.in_sample,
+                settings.out_sample,
+                settings.envelope.is_some(),
+                START_ERRORS.load(Ordering::Relaxed)
+            );
+            match &result {
+                Ok(_) => log(&format!("audio: start_sound {body} ok")),
+                Err(e) => log(&format!("audio: start_sound {body} ERR {e}")),
+            }
+        }
+        result
+    }
+
+    fn start_stream(
+        &mut self,
+        clip_data: ruffle_core::tag_utils::SwfSlice,
+        stream_info: &swf::SoundStreamHead,
+    ) -> Result<SoundInstanceHandle, DecodeError> {
+        let result = self.mixer.start_stream(clip_data, stream_info);
+        if should_log(&STREAM_CALLS, 10) || result.is_err() {
+            match &result {
+                Ok(_) => log(&format!(
+                    "audio: start_stream comp={:?} rate={} ok",
+                    stream_info.stream_format.compression, stream_info.stream_format.sample_rate
+                )),
+                Err(e) => log(&format!(
+                    "audio: start_stream comp={:?} rate={} ERR {e}",
+                    stream_info.stream_format.compression, stream_info.stream_format.sample_rate
+                )),
+            }
+        }
+        result
+    }
+
+    fn start_substream(
+        &mut self,
+        stream_data: Substream,
+        stream_info: &SoundStreamInfo,
+    ) -> Result<SoundInstanceHandle, DecodeError> {
+        let result = self.mixer.start_substream(stream_data, stream_info);
+        if should_log(&SUBSTREAM_CALLS, 10) || result.is_err() {
+            match &result {
+                Ok(_) => log("audio: start_substream ok"),
+                Err(e) => log(&format!("audio: start_substream ERR {e}")),
+            }
+        }
+        result
+    }
+
+    fn stop_sound(&mut self, sound: SoundInstanceHandle) {
+        self.mixer.stop_sound(sound);
+    }
+
+    fn stop_all_sounds(&mut self) {
+        self.mixer.stop_all_sounds();
+        let n = STOP_ALL_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 40 || n % 50 == 0 {
+            log(&format!("audio: stop_all_sounds n={n}"));
+        }
+    }
+
+    fn get_sound_position(&self, instance: SoundInstanceHandle) -> Option<f64> {
+        self.mixer.get_sound_position(instance)
+    }
+
+    fn get_sound_duration(&self, sound: SoundHandle) -> Option<FloatDuration> {
+        self.mixer.get_sound_duration(sound)
+    }
+
+    fn get_sound_size(&self, sound: SoundHandle) -> Option<u32> {
+        self.mixer.get_sound_size(sound)
+    }
+
+    fn get_sound_format(&self, sound: SoundHandle) -> Option<&swf::SoundFormat> {
+        self.mixer.get_sound_format(sound)
+    }
+
+    fn set_sound_transform(&mut self, instance: SoundInstanceHandle, transform: SoundTransform) {
+        let n = TRANSFORM_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 40 || n % 100 == 0 {
+            log(&format!(
+                "audio: set_sound_transform n={n} ll={} lr={} rl={} rr={}",
+                transform.left_to_left,
+                transform.left_to_right,
+                transform.right_to_left,
+                transform.right_to_right
+            ));
+        }
+        self.mixer.set_sound_transform(instance, transform);
+    }
+
+    fn get_sound_peak(&mut self, instance: SoundInstanceHandle) -> Option<[f32; 2]> {
+        self.mixer.get_sound_peak(instance)
+    }
+
+    fn volume(&self) -> f32 {
+        self.mixer.volume()
+    }
+
+    fn set_volume(&mut self, volume: f32) {
+        log(&format!("audio: set_volume {volume}"));
+        self.mixer.set_volume(volume);
+    }
+
+    fn get_sample_history(&self) -> [[f32; 2]; 1024] {
+        self.mixer.get_sample_history()
     }
 }
 
 fn audio_thread(proxy: ruffle_core::backend::audio::AudioMixerProxy, stop: Arc<AtomicBool>) {
+    log("audio: csnd planar mixer thread started");
     unsafe {
-        let bytes = FRAMES_PER_BUF * 2 * core::mem::size_of::<i16>();
-        let buf0 = ctru_sys::linearAlloc(bytes) as *mut i16;
-        let buf1 = ctru_sys::linearAlloc(bytes) as *mut i16;
-        if buf0.is_null() || buf1.is_null() {
-            if !buf0.is_null() {
-                ctru_sys::linearFree(buf0 as *mut _);
+        let ch_bytes = RING_FRAMES * core::mem::size_of::<i16>();
+        let buf_l = ctru_sys::linearAlloc(ch_bytes) as *mut i16;
+        let buf_r = ctru_sys::linearAlloc(ch_bytes) as *mut i16;
+        if buf_l.is_null() || buf_r.is_null() {
+            log("audio: linearAlloc failed for csnd buffers");
+            if !buf_l.is_null() {
+                ctru_sys::linearFree(buf_l as *mut _);
             }
-            if !buf1.is_null() {
-                ctru_sys::linearFree(buf1 as *mut _);
+            if !buf_r.is_null() {
+                ctru_sys::linearFree(buf_r as *mut _);
             }
-            log("audio: linearAlloc failed");
             return;
         }
 
-        core::ptr::write_bytes(buf0, 0, FRAMES_PER_BUF * 2);
-        core::ptr::write_bytes(buf1, 0, FRAMES_PER_BUF * 2);
+        core::ptr::write_bytes(buf_l, 0, RING_FRAMES);
+        core::ptr::write_bytes(buf_r, 0, RING_FRAMES);
 
-        let mut wave0: NdspWaveBuf = core::mem::zeroed();
-        let mut wave1: NdspWaveBuf = core::mem::zeroed();
-        wave0.data_vaddr = buf0 as *mut core::ffi::c_void;
-        wave0.nsamples = FRAMES_PER_BUF as u32;
-        wave1.data_vaddr = buf1 as *mut core::ffi::c_void;
-        wave1.nsamples = FRAMES_PER_BUF as u32;
+        let mut scratch = [0i16; CHUNK_FRAMES * 2];
+        let mut write_frame: usize = 0;
+        let mut last_nz: u32 = 0;
 
-        let bufs: [*mut i16; 2] = [buf0, buf1];
-        let waves: [*mut NdspWaveBuf; 2] = [
-            &mut wave0 as *mut NdspWaveBuf,
-            &mut wave1 as *mut NdspWaveBuf,
-        ];
-
-        // Prime both buffers so ndsp has something to play immediately.
-        for i in 0..2 {
-            fill_and_queue(&proxy, bufs[i], waves[i]);
+        while write_frame < TARGET_AHEAD_FRAMES {
+            last_nz = mix_planar_chunk(&proxy, &mut scratch, buf_l, buf_r, write_frame, CHUNK_FRAMES);
+            write_frame = (write_frame + CHUNK_FRAMES) % RING_FRAMES;
         }
+
+        let _ = ctru_sys::GSPGPU_FlushDataCache(buf_l as *const _, ch_bytes as u32);
+        let _ = ctru_sys::GSPGPU_FlushDataCache(buf_r as *const _, ch_bytes as u32);
+
+        let flags = SOUND_FORMAT_16BIT | SOUND_REPEAT | SOUND_LINEAR_INTERP | SOUND_ENABLE;
+        let rc_l = csndPlaySound(
+            CSND_CH_L as i32,
+            flags,
+            SAMPLE_RATE,
+            1.0,
+            -1.0,
+            buf_l as *mut _,
+            buf_l as *mut _,
+            ch_bytes as u32,
+        );
+        let rc_r = csndPlaySound(
+            CSND_CH_R as i32,
+            flags,
+            SAMPLE_RATE,
+            1.0,
+            1.0,
+            buf_r as *mut _,
+            buf_r as *mut _,
+            ch_bytes as u32,
+        );
+        CSND_SetVol(SOUND_CHANNEL_8, csnd_vol(1.0, 0.0), 0);
+        CSND_SetVol(SOUND_CHANNEL_9, csnd_vol(0.0, 1.0), 0);
+        let rc_u = CSND_UpdateInfo(true);
+
+        log(&format!(
+            "audio: csndPlaySound started rc_l={rc_l:#x} rc_r={rc_r:#x} rc_u={rc_u:#x} bytes={ch_bytes} init_nz={last_nz}"
+        ));
+
+        let start_time = Instant::now();
+        let mut tick: u32 = 0;
+        let mut total_nz: u64 = 0;
+        let mut chunks: u64 = 0;
+        let mut saw_nz = false;
 
         while !stop.load(Ordering::Relaxed) {
-            let mut queued_any = false;
-            for i in 0..2 {
-                let status = core::ptr::read_volatile(&(*waves[i]).status);
-                // DONE or FREE means ndsp finished with it; refill and requeue.
-                if status == NDSP_WBUF_DONE || status == 0 {
-                    fill_and_queue(&proxy, bufs[i], waves[i]);
-                    queued_any = true;
+            let elapsed_frames =
+                ((start_time.elapsed().as_micros() as u64 * SAMPLE_RATE as u64) / 1_000_000) as usize;
+            let play_frame = elapsed_frames % RING_FRAMES;
+            let ahead = (write_frame + RING_FRAMES - play_frame) % RING_FRAMES;
+
+            if ahead > RING_FRAMES / 2 {
+                write_frame = (play_frame + CHUNK_FRAMES) % RING_FRAMES;
+            } else if ahead < TARGET_AHEAD_FRAMES {
+                let mut to_fill = TARGET_AHEAD_FRAMES - ahead;
+                while to_fill >= CHUNK_FRAMES {
+                    last_nz =
+                        mix_planar_chunk(&proxy, &mut scratch, buf_l, buf_r, write_frame, CHUNK_FRAMES);
+                    write_frame = (write_frame + CHUNK_FRAMES) % RING_FRAMES;
+                    chunks += 1;
+                    total_nz += last_nz as u64;
+                    if last_nz > 0 && !saw_nz {
+                        saw_nz = true;
+                        log(&format!("audio: csnd first nonzero chunk tick={tick} nz={last_nz}"));
+                    }
+                    to_fill -= CHUNK_FRAMES;
                 }
             }
-            if !queued_any {
-                // Both buffers still playing/queued; wait a bit.
-                ctru_sys::svcSleepThread(5_000_000); // 5ms
-            } else {
-                // Yield so the game thread keeps running smoothly.
-                ctru_sys::svcSleepThread(1_000_000); // 1ms
+
+            tick = tick.wrapping_add(1);
+            if tick % 1000 == 0 {
+                log(&format!(
+                    "audio: csnd tick={tick} play={play_frame} write={write_frame} nz={last_nz} total_nz={total_nz} chunks={chunks}"
+                ));
             }
+
+            ctru_sys::svcSleepThread(4_000_000);
         }
 
-        ndspChnWaveBufClear(0);
-        // Give DSP a moment to stop reading before freeing linear buffers.
-        ctru_sys::svcSleepThread(10_000_000);
-        ctru_sys::linearFree(buf0 as *mut _);
-        ctru_sys::linearFree(buf1 as *mut _);
+        CSND_SetPlayState(CSND_CH_L, 0);
+        CSND_SetPlayState(CSND_CH_R, 0);
+        let _ = CSND_UpdateInfo(true);
+        ctru_sys::linearFree(buf_l as *mut _);
+        ctru_sys::linearFree(buf_r as *mut _);
     }
 }
 
-unsafe fn fill_and_queue(
+unsafe fn mix_planar_chunk(
     proxy: &ruffle_core::backend::audio::AudioMixerProxy,
-    buf: *mut i16,
-    wave: *mut NdspWaveBuf,
-) {
+    scratch: &mut [i16; CHUNK_FRAMES * 2],
+    buf_l: *mut i16,
+    buf_r: *mut i16,
+    start_frame: usize,
+    frames: usize,
+) -> u32 {
     unsafe {
-        let samples = core::slice::from_raw_parts_mut(buf, FRAMES_PER_BUF * 2);
-        // Silence first so underrun/mixer gaps are silent, not stale audio.
-        for s in samples.iter_mut() {
-            *s = 0;
+        let count = frames.min(CHUNK_FRAMES);
+        let inter = &mut scratch[..count * 2];
+        inter.fill(0);
+        proxy.mix::<i16>(inter);
+
+        let mut nz = 0u32;
+        for f in 0..count {
+            let idx = (start_frame + f) % RING_FRAMES;
+            let l = inter[f * 2];
+            let r = inter[f * 2 + 1];
+            if l != 0 || r != 0 {
+                nz += 1;
+            }
+            core::ptr::write_volatile(buf_l.add(idx), l);
+            core::ptr::write_volatile(buf_r.add(idx), r);
         }
-        proxy.mix::<i16>(samples);
 
-        // Ensure DSP sees the mixed samples.
-        let _ =
-            ctru_sys::GSPGPU_FlushDataCache(samples.as_ptr() as *mut _, (samples.len() * 2) as u32);
+        let first = count.min(RING_FRAMES - start_frame);
+        let _ = ctru_sys::GSPGPU_FlushDataCache(
+            buf_l.add(start_frame) as *const _,
+            (first * 2) as u32,
+        );
+        let _ = ctru_sys::GSPGPU_FlushDataCache(
+            buf_r.add(start_frame) as *const _,
+            (first * 2) as u32,
+        );
+        if first < count {
+            let rem = count - first;
+            let _ = ctru_sys::GSPGPU_FlushDataCache(buf_l as *const _, (rem * 2) as u32);
+            let _ = ctru_sys::GSPGPU_FlushDataCache(buf_r as *const _, (rem * 2) as u32);
+        }
 
-        (*wave).nsamples = FRAMES_PER_BUF as u32;
-        (*wave).status = 0;
-        (*wave).looping = false;
-        ndspChnWaveBufAdd(0, wave);
+        nz
     }
 }

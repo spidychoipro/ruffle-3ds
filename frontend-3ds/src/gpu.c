@@ -135,7 +135,7 @@ bool ruffle_gpu_draw(const RuffleVertex* source, unsigned count, u32 clear,
         vertices = grown;
         vertex_cap = next_cap;
     }
-    if (!C3D_FrameBegin(0)) return false;
+    if (!C3D_FrameBegin(C3D_FRAME_SYNCDRAW)) return false;
     memcpy(vertices, source, count * sizeof(RuffleVertex));
     GSPGPU_FlushDataCache(vertices, count * sizeof(RuffleVertex));
     C3D_RenderTargetClear(target, C3D_CLEAR_ALL, clear, 0);

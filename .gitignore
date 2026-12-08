@@ -19,3 +19,6 @@ RECOVER_*.fla
 
 # A developers local Flash Player harness config
 .flash_players.toml
+
+# Local scratch/backup files from 3DS debugging
+frontend-3ds/src/*.bak*
