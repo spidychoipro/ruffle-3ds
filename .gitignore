@@ -21,4 +21,4 @@ RECOVER_*.fla
 .flash_players.toml
 
 # Local scratch/backup files from 3DS debugging
-frontend-3ds/src/*.bak*
+frontend-3ds/**/*.bak*

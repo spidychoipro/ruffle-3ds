@@ -38,7 +38,7 @@ try {
     $settings += "`nRomFs:`n  RootPath: `"$romfsDir`"`n"
     [System.IO.File]::WriteAllText($runtimeRsf, $settings, [System.Text.UTF8Encoding]::new($false))
     $pending = Join-Path $release 'ruffle_3ds.building.cia'
-    & (Join-Path $tools 'makerom.exe') -f cia -o $pending -elf $elf.FullName -rsf $runtimeRsf -icon (Join-Path $dist 'ruffle_3ds.smdh') -banner (Join-Path $dist 'banner.bnr') -target t
+    & (Join-Path $tools 'makerom.exe') -f cia -o $pending -elf $elf.FullName -rsf $runtimeRsf -icon (Join-Path $dist 'ruffle_3ds.smdh') -banner (Join-Path $dist 'banner.bnr') -desc app:2
     if ($LASTEXITCODE -ne 0) { throw 'CIA packaging failed' }
     Move-Item -LiteralPath $pending -Destination (Join-Path $release 'ruffle_3ds.cia') -Force
     Get-FileHash -LiteralPath (Join-Path $release 'ruffle_3ds.elf'), (Join-Path $release 'ruffle_3ds.3dsx'), (Join-Path $release 'ruffle_3ds.cia')

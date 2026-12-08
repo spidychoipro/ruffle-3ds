@@ -982,6 +982,8 @@ impl<'a> App<'a> {
         seed_input_state(&mut input, held_at_launch);
         player.handle_event(PlayerEvent::FocusGained);
         rlog!("input: held-at-launch keys seeded without synthetic press events");
+        let mut logged_first_tick = false;
+        let mut logged_first_render = false;
 
         loop {
             if !self.apt.main_loop() {
@@ -1062,10 +1064,17 @@ impl<'a> App<'a> {
             if watch {
                 rlog!("click-watch: tick begin frame={:?}", player.current_frame());
             }
+            if !logged_first_tick {
+                rlog!("loop: first tick begin frame={:?} dt_ms={:.2}", player.current_frame(), dt_ms);
+            }
             let tick_start = Instant::now();
             player.tick(FloatDuration::from_millis(dt_ms));
             metrics.tick_ms += tick_start.elapsed().as_secs_f64() * 1000.0;
             metrics.ticks += 1;
+            if !logged_first_tick {
+                rlog!("loop: first tick end frame={:?}", player.current_frame());
+                logged_first_tick = true;
+            }
             metrics.simulated_ms += dt_ms;
 
             if watch {
@@ -1076,7 +1085,14 @@ impl<'a> App<'a> {
                 if watch {
                     rlog!("click-watch: render begin");
                 }
-                player.render();
+                if !logged_first_render {
+                rlog!("loop: first render begin frame={:?}", player.current_frame());
+            }
+            player.render();
+            if !logged_first_render {
+                rlog!("loop: first render end frame={:?}", player.current_frame());
+                logged_first_render = true;
+            }
                 metrics.renders += 1;
                 if watch {
                     rlog!("click-watch: render end");
