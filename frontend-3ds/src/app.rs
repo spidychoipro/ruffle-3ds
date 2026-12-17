@@ -142,6 +142,7 @@ pub fn run() {
         dev_mode: Path::new(DEV_FLAG).exists(),
         show_perf: false,
         fatal: None,
+        swf_info_cache: HashMap::new(),
     };
 
     let _ = fs::create_dir_all(SWF_DIR);
@@ -274,6 +275,7 @@ struct App<'a> {
     dev_mode: bool,
     show_perf: bool,
     fatal: Option<String>,
+    swf_info_cache: HashMap<PathBuf, String>,
 }
 
 #[derive(Clone)]
@@ -544,7 +546,8 @@ impl<'a> App<'a> {
                 );
                 fb.fill_rect(12, 58, 376, 1, 60, 80, 100);
 
-                if let Some(entry) = self.selected_entry() {
+                let selected = self.selected_entry().cloned();
+                if let Some(entry) = selected {
                     crate::ui_text::draw_text(
                         &mut fb,
                         12.0,
@@ -771,7 +774,16 @@ impl<'a> App<'a> {
         // details are drawn in draw_launcher
     }
 
-    fn describe_swf(&self, path: &Path) -> String {
+    fn describe_swf(&mut self, path: &Path) -> String {
+        if let Some(info) = self.swf_info_cache.get(path) {
+            return info.clone();
+        }
+        let info = Self::read_swf_info(path);
+        self.swf_info_cache.insert(path.to_path_buf(), info.clone());
+        info
+    }
+
+    fn read_swf_info(path: &Path) -> String {
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
             Err(error) => return format!("Could not read header: {error}"),
