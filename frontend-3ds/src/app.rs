@@ -908,10 +908,14 @@ impl<'a> App<'a> {
         };
 
         let cursor: Cursor = Arc::new(Mutex::new(None));
+        let keyboard_request = crate::text_input::new_request();
         let presents = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let mut builder = PlayerBuilder::new()
             .with_movie(movie)
             .with_log(FileLogBackend)
+            .with_ui(crate::text_input::SwkbdUiBackend::new(Arc::clone(
+                &keyboard_request,
+            )))
             .with_locale(DeterministicLocaleBackend::default())
             .with_renderer(FramebufferRenderer::new(
                 ViewportDimensions {
@@ -942,7 +946,13 @@ impl<'a> App<'a> {
             swf.len()
         );
         self.draw_bottom_game_ui(&name, false, Mode::Movement);
-        self.run_player_loop(player.lock().unwrap(), cursor, presents, &name);
+        self.run_player_loop(
+            player.lock().unwrap(),
+            cursor,
+            presents,
+            &name,
+            &keyboard_request,
+        );
     }
 
     fn draw_bottom_game_ui(&mut self, name: &str, perf: bool, mode: Mode) {
@@ -1042,6 +1052,7 @@ impl<'a> App<'a> {
         cursor: Cursor,
         presents: Arc<std::sync::atomic::AtomicU32>,
         name: &str,
+        keyboard_request: &crate::text_input::KeyboardRequest,
     ) {
         let started = Instant::now();
         let mut last_frame = started;
@@ -1178,6 +1189,24 @@ impl<'a> App<'a> {
             }
             input.click_watch = input.click_watch.saturating_sub(1);
             metrics.render_ms += render_start.elapsed().as_secs_f64() * 1000.0;
+
+            // Editable EditText focused during input/tick: launch the
+            // system software keyboard (blocking applet) and feed the
+            // result back as TextInput events.
+            if crate::text_input::launch_keyboard_if_requested(
+                keyboard_request,
+                self.apt,
+                self.gfx,
+                &mut player,
+            ) {
+                // Applet owned the bottom screen; restore game UI and
+                // make sure keys held while typing do not leak in.
+                release_gamepad(&mut player, &mut input);
+                self.hid.scan_input();
+                seed_input_state(&mut input, self.hid.keys_held());
+                self.draw_bottom_game_ui(name, self.show_perf, input.pointer.mode);
+                last_frame = Instant::now();
+            }
 
             #[cfg(feature = "pointer-test")]
             for (index, second) in [17.0, 20.0, 25.0].into_iter().enumerate() {
