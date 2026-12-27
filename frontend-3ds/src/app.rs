@@ -22,7 +22,10 @@ const AUTO_FILE: &str = "/3ds/ruffle/auto";
 const DEV_FLAG: &str = "/3ds/ruffle/dev";
 const DIAG_FLAG: &str = "/3ds/ruffle/diag";
 const PAGE_SIZE: usize = 7;
-const MAX_TICK_MS: f64 = 100.0;
+// Cap only guards suspend/hitch. A 100ms cap made slow hosts run the
+// movie at a fraction of real time: nested clips looped visibly while the
+// main timeline never reached the next scene (intro segment repeating).
+const MAX_TICK_MS: f64 = 500.0;
 const VIEW_W: f64 = 400.0;
 const VIEW_H: f64 = 240.0;
 
@@ -1166,6 +1169,10 @@ impl<'a> App<'a> {
                 logged_first_tick = true;
             }
             metrics.simulated_ms += dt_ms;
+            if let Some(f) = player.current_frame() {
+                metrics.frame_min = Some(metrics.frame_min.map_or(f, |m| m.min(f)));
+                metrics.frame_max = Some(metrics.frame_max.map_or(f, |m| m.max(f)));
+            }
 
             if watch {
                 rlog!("click-watch: tick end frame={:?}", player.current_frame());
@@ -1229,7 +1236,7 @@ impl<'a> App<'a> {
                 let frame_ms_target = 1000.0 / player.frame_rate().max(0.001);
                 let target_fps: f64 = (1000.0 / frame_ms_target).clamp(0.1, 120.0);
                 rlog!(
-                    "{:.1}s window: target {:.1}fps/{:.1}ms | {:.1} tick/s {:.1} render/s {:.1} display/s | tick {:.1}ms render {:.1}ms wait {:.1}ms | sim/real {:.2} | elapsed {:.1}s | mem {}",
+                    "{:.1}s window: target {:.1}fps/{:.1}ms | {:.1} tick/s {:.1} render/s {:.1} display/s | tick {:.1}ms render {:.1}ms wait {:.1}ms | sim/real {:.2} | frames {:?}..{:?} | elapsed {:.1}s | mem {}",
                     seconds,
                     target_fps,
                     frame_ms_target,
@@ -1240,6 +1247,8 @@ impl<'a> App<'a> {
                     metrics.render_ms / metrics.renders.max(1) as f64,
                     metrics.wait_ms / metrics.ticks.max(1) as f64,
                     metrics.simulated_ms / metrics.real_ms.max(1.0),
+                    metrics.frame_min,
+                    metrics.frame_max,
                     now.duration_since(started).as_secs_f64(),
                     memory_status(),
                 );
@@ -1419,6 +1428,8 @@ fn gamepad_mapping() -> HashMap<GamepadButton, KeyCode> {
 
 #[derive(Default)]
 struct FrameMetrics {
+    frame_min: Option<u16>,
+    frame_max: Option<u16>,
     ticks: u32,
     renders: u32,
     simulated_ms: f64,
