@@ -1214,9 +1214,16 @@ impl<'a> App<'a> {
             // call is exactly one movie frame. Timers get the owed
             // time once, and a single tick(0) services audio/sockets
             // and applies skew at most once per loop.
+            // A frame due within a quarter frame runs now. round()
+            // required half a frame of debt: with a 66ms host loop and
+            // an 83ms movie frame, owed alternated 1,1,0 and the 0
+            // loops fell into tick(elapsed), whose accumulator/audio
+            // skew stepping is a second, uncontrolled frame source.
+            // Quarter-frame tolerance makes stepping deterministic:
+            // exactly the owed frames run, via run_frame() only.
             let owed_chunks = if player.is_playing() {
-                ((owed_ms / frame_ms).round() as i64).clamp(0, i64::from(MAX_CATCHUP_FRAMES))
-                    as u32
+                (((owed_ms / frame_ms) + 0.75).floor() as i64)
+                    .clamp(0, i64::from(MAX_CATCHUP_FRAMES)) as u32
             } else {
                 0
             };
@@ -1246,7 +1253,11 @@ impl<'a> App<'a> {
                 // timers/audio/input with the real elapsed time, but do
                 // not advance the movie schedule. While suspended, drop
                 // the debt so resuming does not burst.
-                player.tick(FloatDuration::from_millis(elapsed_ms.min(frame_ms)));
+                // tick(0), not tick(elapsed): tick() would run frames
+                // through its own accumulator/skew path, double-stepping
+                // against the schedule above. Timers still get real time.
+                player.update_timers(FloatDuration::from_millis(elapsed_ms.min(frame_ms)));
+                player.tick(FloatDuration::from_millis(0.0));
                 if !player.is_playing() {
                     sim_clock_ms = target_sim_ms;
                 }
@@ -1304,10 +1315,16 @@ impl<'a> App<'a> {
             // tessellation/collect every loop is what makes the loop
             // render-bound in the first place.
             let escalated = min_chunks > 1 && owed_chunks == 1;
+            // Catching up (chunks > 1) must not render: behind_ms is
+            // measured after sim_clock advanced, so a catch-up loop
+            // looked "caught up" and tessellated every loop, and the
+            // render cost recreated the debt it just repaid. Skip
+            // until a single-frame loop, pointer feedback, or 24
+            // unrendered movie frames (visual safety net).
             let skip_render = logged_first_render
-                && frames_since_render < 48
+                && frames_since_render < 24
                 && !pointer_dirty
-                && (behind || (escalated && loop_count % 2 == 1));
+                && (behind || chunks > 1 || (escalated && loop_count % 2 == 1));
             let mut rendered_this_loop = false;
             if (player.needs_render() || pointer_dirty) && !skip_render {
                 rendered_this_loop = true;
@@ -1389,7 +1406,7 @@ impl<'a> App<'a> {
             metrics.wait_ms += wait_start.elapsed().as_secs_f64() * 1000.0;
             metrics.real_ms += frame_start.elapsed().as_secs_f64() * 1000.0;
             loop_count += 1;
-            if loop_count <= 60 || loop_count % 30 == 0 {
+            if loop_count <= 10 || loop_count % 30 == 0 {
                 rlog!(
                     "loop: #{} frame={:?} elapsed={:.1}ms owed={} chunks={} min={} single={} tick={:.1}ms render={:.1}ms behind={:.1}ms skipped={}",
                     loop_count,
@@ -1755,11 +1772,24 @@ fn install_panic_hook() {
 }
 pub(crate) fn log_to_file(line: &str) {
     use std::io::Write;
-    if let Ok(mut f) = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(LOG_FILE)
-    {
-        let _ = writeln!(f, "{line}");
+    // Keep the handle open. Opening/appending/closing the SD file for
+    // every line cost ~40ms per host loop in Azahar (elapsed 66ms vs
+    // tick+render 27ms in the 고향만두 log), pacing the game loop by
+    // filesystem HLE instead of by the movie schedule.
+    static LOG_HANDLE: std::sync::OnceLock<Mutex<Option<fs::File>>> =
+        std::sync::OnceLock::new();
+    let cell = LOG_HANDLE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = cell.lock() {
+        if guard.is_none() {
+            *guard = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(LOG_FILE)
+                .ok();
+        }
+        if let Some(f) = guard.as_mut() {
+            let _ = writeln!(f, "{line}");
+            let _ = f.flush();
+        }
     }
 }
