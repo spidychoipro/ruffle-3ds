@@ -22,3 +22,10 @@ RECOVER_*.fla
 
 # Local scratch/backup files from 3DS debugging
 frontend-3ds/**/*.bak*
+
+# 3DS build outputs and device diagnostics (frontend-3ds)
+*.3dsx
+*.cia
+*.elf
+frontend-3ds/**/run.log
+frontend-3ds/**/*.ppm
