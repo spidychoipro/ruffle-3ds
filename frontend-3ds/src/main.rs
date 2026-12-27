@@ -17,6 +17,9 @@ mod app;
 mod renderer;
 
 #[cfg(target_os = "horizon")]
+mod text_input;
+
+#[cfg(target_os = "horizon")]
 mod ui_text;
 
 #[cfg(target_os = "horizon")]
