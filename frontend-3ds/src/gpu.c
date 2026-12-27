@@ -14,6 +14,16 @@ static void gpu_trace(const char *msg) {
         fclose(f);
     }
 }
+/* Init-stage logging is unconditional: it runs once per game launch, and the
+   whole point is recording which stage failed on real hardware (#24). */
+static void gpu_init_log(const char *msg) {
+    FILE *f = fopen("sdmc:/3ds/ruffle/gpu_trace.log", "a");
+    if (f) {
+        fprintf(f, "%s\n", msg);
+        fflush(f);
+        fclose(f);
+    }
+}
 #include <string.h>
 #include "gpu_shader.h"
 
@@ -90,11 +100,16 @@ bool ruffle_gpu_init(void) {
         FILE *flag = fopen("sdmc:/3ds/ruffle/gpu_trace", "r");
         if (flag) { trace_enabled = true; fclose(flag); }
     }
-    if (!C3D_Init(0x100000)) return false;
+    gpu_init_log("gpu init: begin");
+    if (!C3D_Init(0x100000)) { gpu_init_log("gpu init: C3D_Init failed"); return false; }
+    gpu_init_log("gpu init: C3D_Init ok");
     vertex_cap = INITIAL_VERTICES;
     vertices = linearAlloc(sizeof(RuffleVertex) * vertex_cap);
+    gpu_init_log(vertices ? "gpu init: linearAlloc ok" : "gpu init: linearAlloc failed");
     target = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
+    gpu_init_log(target ? "gpu init: RenderTargetCreate ok" : "gpu init: RenderTargetCreate failed");
     shader = DVLB_ParseFile((u32*)gpu_shader, sizeof(gpu_shader));
+    gpu_init_log(shader ? "gpu init: DVLB_ParseFile ok" : "gpu init: DVLB_ParseFile failed");
     if (!vertices || !target || !shader) {
         if (vertices) linearFree(vertices);
         if (target) C3D_RenderTargetDelete(target);
@@ -113,7 +128,7 @@ bool ruffle_gpu_init(void) {
     model_uniform = shaderInstanceGetUniformLocation(program.vertexShader, "model");
     Mtx_OrthoTilt(&projection, 0.0f, 400.0f, 240.0f, 0.0f, 0.0f, 1.0f, true);
     ready = true;
-    gpu_trace("gpu: ready");
+    gpu_init_log("gpu init: ready");
     return true;
 }
 
