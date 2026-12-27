@@ -1181,23 +1181,22 @@ impl<'a> App<'a> {
                 rlog!("loop: first tick begin frame={:?} dt_ms={:.2}", player.current_frame(), dt_ms);
             }
             let tick_start = Instant::now();
-            // Execute every owed movie frame, one frame-sized tick each.
-            // A single tick(dt) does NOT guarantee dt worth of frames:
-            // the core caps frames per tick with a heuristic based on
-            // average run_frame() cost (clamped to 1..=5) and then
-            // resets its accumulator, discarding the remaining debt.
-            // Each frame-sized chunk tick runs at least one frame.
-            //
-            // There is deliberately NO wall-clock tick budget and no
-            // early break: the previous budget (two movie frames of
-            // wall time) broke out after the first chunk whenever
-            // run_frame() was slow, discarding the rest of the debt
-            // forever -- the timeline advanced one frame, then the
-            // scene repeated. The only bound is MAX_CATCHUP_FRAMES
-            // chunks per loop; debt beyond that (suspend/hitch) is
-            // dropped by resyncing sim_clock_ms, but the frames inside
-            // the cap always execute, so the timeline monotonically
-            // reaches later frames on any host speed.
+            // Execute every owed movie frame with run_frame() directly.
+            // tick() must NOT be called once per owed frame: it is a
+            // once-per-host-frame entry point, and besides the
+            // max-frames heuristic + accumulator reset, every tick()
+            // call applies the stream-audio skew correction to the
+            // accumulator (frame_accumulator += audio_skew). That
+            // correction is absolute, not per-dt: when the audio
+            // stream lags the timeline by, say, 0.5s, each chunk tick
+            // subtracts another 0.5s, so chunk ticks cancel each
+            // other and run_frame() stops being reached at all --
+            // nested clips loop in place and the main timeline never
+            // reaches the next scene, no matter how many chunks run.
+            // run_frame() has no accumulator, heuristic, or skew: one
+            // call is exactly one movie frame. Timers get the owed
+            // time once, and a single tick(0) services audio/sockets
+            // and applies skew at most once per loop.
             let chunks = if player.is_playing() {
                 ((owed_ms / frame_ms).round() as i64).clamp(0, i64::from(MAX_CATCHUP_FRAMES))
                     as u32
@@ -1216,10 +1215,12 @@ impl<'a> App<'a> {
                 }
             } else {
                 for _ in 0..chunks {
-                    player.tick(FloatDuration::from_millis(frame_ms));
+                    player.run_frame();
                     ticked_ms += frame_ms;
                     frames_since_render += 1;
                 }
+                player.update_timers(FloatDuration::from_millis(ticked_ms));
+                player.tick(FloatDuration::from_millis(0.0));
                 sim_clock_ms += ticked_ms;
                 // Debt beyond the catch-up cap (long suspend/hitch):
                 // resync instead of spiralling for minutes. Debt inside
