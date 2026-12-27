@@ -17,6 +17,13 @@ use ruffle_core::{FloatDuration, LoadBehavior, PlayerBuilder, TickMode};
 use ruffle_render::backend::ViewportDimensions;
 
 const SWF_DIR: &str = "/3ds/ruffle";
+/// Other common SD-card locations users drop SWF files into. The launcher
+/// root list aggregates SWFs found directly in these folders (shown with a
+/// `folder/` prefix) so a game placed at e.g. sdmc:/sfw/mandu.swf or
+/// sdmc:/swf/game.swf is visible without moving it into /3ds/ruffle first.
+/// Missing folders are ignored silently; this is generic path discovery,
+/// not a per-game special case.
+const EXTRA_SWF_DIRS: &[&str] = &["/", "/sfw", "/swf", "/flash", "/3ds/flash"];
 const LOG_FILE: &str = "/3ds/ruffle/run.log";
 const AUTO_FILE: &str = "/3ds/ruffle/auto";
 const DEV_FLAG: &str = "/3ds/ruffle/dev";
@@ -473,54 +480,83 @@ impl<'a> App<'a> {
 
     fn refresh_entries(&mut self) {
         self.entries.clear();
-        match fs::read_dir(&self.current_dir) {
-            Ok(entries) => {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    let Ok(meta) = entry.metadata() else { continue };
-                    if meta.is_dir() {
-                        let name = path
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .to_string();
-                        let sort_key = name.to_lowercase();
-                        self.entries.push(FileEntry {
-                            path,
-                            name,
-                            kind: EntryKind::Dir,
-                            size: 0,
-                            sort_key,
-                            info: None,
-                        });
-                    } else if path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("swf"))
-                    {
-                        let name = path
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .to_string();
-                        let sort_key = name.to_lowercase();
-                        self.entries.push(FileEntry {
-                            path,
-                            name,
-                            kind: EntryKind::Swf,
-                            size: meta.len(),
-                            sort_key,
-                            info: None,
-                        });
-                    }
+        // (directory to scan, name prefix for aggregated entries)
+        let mut scan_dirs: Vec<(PathBuf, Option<String>)> =
+            vec![(self.current_dir.clone(), None)];
+        if self.current_dir == Path::new(SWF_DIR) {
+            for extra in EXTRA_SWF_DIRS {
+                let dir = PathBuf::from(extra);
+                if dir != self.current_dir && dir.is_dir() {
+                    let prefix = if *extra == "/" {
+                        String::new()
+                    } else {
+                        format!("{}/", extra.trim_start_matches('/'))
+                    };
+                    scan_dirs.push((dir, Some(prefix)));
                 }
             }
-            Err(error) => {
-                self.fatal = Some(format!(
-                    "Cannot read {}: {error}",
-                    self.current_dir.display()
-                ));
-                rlog!("{}", self.fatal.as_ref().unwrap());
+        }
+        for (scan_dir, prefix) in &scan_dirs {
+            let is_primary = prefix.is_none();
+            match fs::read_dir(scan_dir) {
+                Ok(entries) => {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if self.entries.iter().any(|e| e.path == path) {
+                            continue;
+                        }
+                        let Ok(meta) = entry.metadata() else { continue };
+                        let file_name = path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_string();
+                        if meta.is_dir() {
+                            // Aggregated locations contribute their SWF
+                            // files directly; only the primary directory
+                            // is browsable as folders.
+                            if !is_primary {
+                                continue;
+                            }
+                            let sort_key = file_name.to_lowercase();
+                            self.entries.push(FileEntry {
+                                path,
+                                name: file_name,
+                                kind: EntryKind::Dir,
+                                size: 0,
+                                sort_key,
+                                info: None,
+                            });
+                        } else if path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("swf"))
+                        {
+                            let name = match prefix {
+                                Some(prefix) => format!("{prefix}{file_name}"),
+                                None => file_name,
+                            };
+                            let sort_key = name.to_lowercase();
+                            self.entries.push(FileEntry {
+                                path,
+                                name,
+                                kind: EntryKind::Swf,
+                                size: meta.len(),
+                                sort_key,
+                                info: None,
+                            });
+                        }
+                    }
+                }
+                Err(error) => {
+                    if is_primary {
+                        self.fatal = Some(format!(
+                            "Cannot read {}: {error}",
+                            self.current_dir.display()
+                        ));
+                        rlog!("{}", self.fatal.as_ref().unwrap());
+                    }
+                }
             }
         }
         self.entries.sort_by(|a, b| match (a.kind, b.kind) {
@@ -529,6 +565,11 @@ impl<'a> App<'a> {
             _ => a.sort_key.cmp(&b.sort_key),
         });
         self.cursor = self.cursor.min(self.entries.len().saturating_sub(1));
+        rlog!(
+            "launcher: {} entries in {} (incl. extra SWF dirs)",
+            self.entries.len(),
+            self.current_dir.display()
+        );
     }
 
     fn page_count(&self) -> usize {
@@ -561,13 +602,16 @@ impl<'a> App<'a> {
         if self.current_dir == root {
             return;
         }
-        if let Some(parent) = self.current_dir.parent() {
-            if parent.starts_with(root) {
-                self.current_dir = parent.to_path_buf();
-                self.cursor = 0;
-                self.refresh_entries();
-            }
-        }
+        // Inside the launcher root, go to the parent folder; from any
+        // aggregated location outside it, B returns to the launcher root
+        // instead of getting stuck.
+        let next = match self.current_dir.parent() {
+            Some(parent) if parent.starts_with(root) => parent.to_path_buf(),
+            _ => root.to_path_buf(),
+        };
+        self.current_dir = next;
+        self.cursor = 0;
+        self.refresh_entries();
     }
 
     fn draw_launcher(&mut self) {
