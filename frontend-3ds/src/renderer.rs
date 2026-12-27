@@ -263,6 +263,18 @@ impl FramebufferRenderer {
     pub fn new(dimensions: ViewportDimensions, cursor: Cursor, presents: Arc<AtomicU32>) -> Self {
         let gpu =
             !std::path::Path::new("/3ds/ruffle/software").exists() && unsafe { ruffle_gpu_init() };
+        if gpu {
+            // Citro3D FrameEnd transfer/swap assumes double buffering ON (the
+            // gfxInitDefault default). enter_game_mode configured the top
+            // screen for software rendering (double buffering OFF), which
+            // mismatches the GPU path on real hardware (#24). Software
+            // fallback frames still work: they draw into the back buffer
+            // returned by gfxGetFramebuffer and swap.
+            unsafe {
+                ctru_sys::gfxSetDoubleBuffering(ctru_sys::GFX_TOP, true);
+                ctru_sys::gfxScreenSwapBuffers(ctru_sys::GFX_TOP, false);
+            }
+        }
         crate::rlog!(
             "renderer: Citro3D vector acceleration {}",
             if gpu { "ready" } else { "disabled/unavailable" }
