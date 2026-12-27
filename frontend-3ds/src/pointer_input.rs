@@ -195,3 +195,37 @@ impl Pointer {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn touch(x: u16, y: u16) -> Sample {
+        Sample { touch: Some((x, y)), ..Default::default() }
+    }
+
+    #[test]
+    fn touch_press_and_release_is_a_click() {
+        // Flash on(release) buttons (e.g. a start button) need Down+Up.
+        let mut p = Pointer::default();
+        let down = p.update(touch(252, 195), 0.016);
+        assert_eq!(p.mode, Mode::Cursor);
+        assert!(down.events.iter().flatten().any(|e| matches!(e, Event::Down(..))));
+        let up = p.update(Sample::default(), 0.016);
+        assert!(up.events.iter().flatten().any(|e| matches!(e, Event::Up(..))));
+    }
+
+    #[test]
+    fn touch_position_maps_to_top_screen() {
+        let mut p = Pointer::default();
+        let u = p.update(touch(319, 239), 0.016);
+        assert_eq!(u.visible, Some((399.0, 239.0)));
+    }
+
+    #[test]
+    fn movement_mode_click_does_not_press() {
+        let mut p = Pointer::default();
+        let u = p.update(Sample { click: true, click_down: true, ..Default::default() }, 0.016);
+        assert!(u.events.iter().flatten().all(|e| !matches!(e, Event::Down(..))));
+    }
+}

@@ -1106,6 +1106,7 @@ impl<'a> App<'a> {
         // actually progresses. Reaching later scenes beats exact speed
         // on a host that cannot render at movie rate anyway.
         let mut single_frame_render_loops = 0u32;
+        let mut prev_loop_work_ms = 0.0f64;
         let max_min_chunks = ((250.0 / frame_ms).ceil() as u32).clamp(1, 12);
         let mut logged_first_render = false;
 
@@ -1234,19 +1235,28 @@ impl<'a> App<'a> {
             } else {
                 0
             };
-            // Escalated minimum: 4+ consecutive single-frame render loops
-            // -> at least 2 frames/loop, 8+ -> 3, 12+ -> 4, 16+ -> cap.
-            // Any idle (chunks==0) loop resets this below, so a host that
-            // keeps up never escalates.
-            let min_chunks = if elapsed_ms >= frame_ms * 0.85 {
+            // Escalated minimum, only for a host whose loop blocks
+            // outside measured tick+render work (HLE services, SD log,
+            // audio): gap_ms is last loop's elapsed time minus its
+            // tick+render time. The 고향만두 Azahar log showed elapsed
+            // 50-67ms with tick+render ~27ms, i.e. a ~40ms gap pacing
+            // the loop. A host that merely loops at movie rate has a
+            // small gap and must never escalate (that would fast-forward
+            // gameplay), and any idle (owed 0) loop resets the counter
+            // below, so an honest 50/66ms host -- whose owed pattern
+            // includes idle loops -- never escalates either. Thresholds
+            // are high (12+ consecutive single-frame loops) for the
+            // same reason: brief catch-up bursts are not evidence.
+            let gap_ms = (elapsed_ms - prev_loop_work_ms).max(0.0);
+            let min_chunks = if gap_ms < 20.0 {
                 1
-            } else if single_frame_render_loops >= 16 {
+            } else if single_frame_render_loops >= 36 {
                 max_min_chunks
-            } else if single_frame_render_loops >= 12 {
+            } else if single_frame_render_loops >= 28 {
                 4.min(max_min_chunks)
-            } else if single_frame_render_loops >= 8 {
+            } else if single_frame_render_loops >= 20 {
                 3.min(max_min_chunks)
-            } else if single_frame_render_loops >= 4 {
+            } else if single_frame_render_loops >= 12 {
                 2.min(max_min_chunks)
             } else {
                 1
@@ -1364,6 +1374,7 @@ impl<'a> App<'a> {
             input.click_watch = input.click_watch.saturating_sub(1);
             let render_elapsed_ms = render_start.elapsed().as_secs_f64() * 1000.0;
             metrics.render_ms += render_elapsed_ms;
+            prev_loop_work_ms = tick_elapsed_ms + render_elapsed_ms;
             // Escalation bookkeeping: count consecutive loops that owed
             // exactly one frame and rendered (or would have rendered --
             // escalated skip loops still count, otherwise skipping render
@@ -1374,7 +1385,7 @@ impl<'a> App<'a> {
             if owed_chunks == 1 && (rendered_this_loop || escalated) {
                 single_frame_render_loops = single_frame_render_loops.saturating_add(1);
             } else if owed_chunks == 0 {
-                single_frame_render_loops = single_frame_render_loops.saturating_sub(1);
+                single_frame_render_loops = 0;
             } else if owed_chunks > 1 {
                 single_frame_render_loops = 0;
             }
