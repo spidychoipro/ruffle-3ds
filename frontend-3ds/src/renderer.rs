@@ -78,9 +78,25 @@ impl BitmapHandleImpl for FbBitmapHandle {}
 /// stride, matching what core's `copy_pixels_to_bitmapdata` expects.
 #[derive(Debug)]
 struct FbSyncHandle {
-    pixels: Vec<u8>,
+    // Arc so `apply_filter` can share the destination bitmap's buffer
+    // instead of cloning a second full-size copy for the sync readback.
+    pixels: Arc<Vec<u8>>,
     width_bytes: u32,
 }
+
+/// Upper bound on total CPU-side bitmap storage (`bitmaps` map). There is
+/// no unregister/eviction in the RenderBackend trait, so every cache
+/// bitmap ever created (including superseded sizes) stays resident;
+/// without a bound, enabling cache-as-bitmap can grow this until the
+/// process aborts on allocation failure. Only `create_empty_texture`
+/// (the cache-as-bitmap path) is gated: core treats its failure as
+/// "no cache" and draws the object directly, so exceeding the budget
+/// degrades to the pre-offscreen behaviour instead of crashing.
+/// `register_bitmap` (SWF assets / BitmapData, whose caller panics on
+/// failure) is counted but not gated. 24MiB is a guess against the old
+/// 3DS application memory area and must be tuned on real hardware;
+/// transient filter/draw copies come on top of this.
+const MAX_BITMAP_BYTES: usize = 24 * 1024 * 1024;
 
 impl SyncHandle for FbSyncHandle {}
 
@@ -264,6 +280,8 @@ pub struct FramebufferRenderer {
     fallback_logged: bool,
     tessellator: ShapeTessellator,
     bitmaps: HashMap<u32, FbBitmap>,
+    bitmap_bytes: usize,
+    bitmap_budget_logged: bool,
     next_bitmap_id: u32,
     cursor: Cursor,
     presents: Arc<AtomicU32>,
@@ -304,6 +322,8 @@ impl FramebufferRenderer {
             fallback_logged: false,
             tessellator: ShapeTessellator::new().with_tolerance_scale(tessellation_scale()),
             bitmaps: HashMap::new(),
+            bitmap_bytes: 0,
+            bitmap_budget_logged: false,
             next_bitmap_id: 1,
             cursor,
             presents,
@@ -317,6 +337,7 @@ impl FramebufferRenderer {
     fn alloc_bitmap(&mut self, bitmap: FbBitmap) -> BitmapHandle {
         let id = self.next_bitmap_id;
         self.next_bitmap_id += 1;
+        self.bitmap_bytes = self.bitmap_bytes.saturating_add(bitmap.rgba.len());
         self.bitmaps.insert(id, bitmap);
         let handle = BitmapHandle(Arc::new(FbBitmapHandle { _id: id }));
         handle
@@ -346,7 +367,11 @@ impl FramebufferRenderer {
                     }
                 }
             }
-            self.bitmaps.insert(handle._id, bitmap);
+            let new_len = bitmap.rgba.len();
+            if let Some(old) = self.bitmaps.insert(handle._id, bitmap) {
+                self.bitmap_bytes = self.bitmap_bytes.saturating_sub(old.rgba.len());
+            }
+            self.bitmap_bytes = self.bitmap_bytes.saturating_add(new_len);
         }
     }
 
@@ -382,22 +407,38 @@ impl FramebufferRenderer {
         if width == 0 || height == 0 {
             return false;
         }
-        let mut dest = (*bitmap.rgba).clone();
-        if dest.len() != width as usize * height as usize * 4 {
+        let dest_len = width as usize * height as usize * 4;
+        if bitmap.rgba.len() != dest_len {
             return false;
         }
-        if let Some(clear) = clear {
-            let a = u32::from(clear.a);
-            let pixel = [
-                (u32::from(clear.r) * a / 255) as u8,
-                (u32::from(clear.g) * a / 255) as u8,
-                (u32::from(clear.b) * a / 255) as u8,
-                clear.a,
-            ];
-            for chunk in dest.chunks_exact_mut(4) {
-                chunk.copy_from_slice(&pixel);
+        // Fallible allocation: a failed cache render must leave the old
+        // bitmap in place (stale but visible), not abort the process.
+        // With `clear` every pixel is overwritten, so skip cloning the
+        // old contents entirely.
+        let mut dest = match clear {
+            Some(clear) => {
+                let mut dest = Vec::new();
+                if dest.try_reserve_exact(dest_len).is_err() {
+                    return false;
+                }
+                dest.resize(dest_len, 0);
+                let a = u32::from(clear.a);
+                let pixel = [
+                    (u32::from(clear.r) * a / 255) as u8,
+                    (u32::from(clear.g) * a / 255) as u8,
+                    (u32::from(clear.b) * a / 255) as u8,
+                    clear.a,
+                ];
+                for chunk in dest.chunks_exact_mut(4) {
+                    chunk.copy_from_slice(&pixel);
+                }
+                dest
             }
-        }
+            None => match crate::offscreen::try_clone(&bitmap.rgba) {
+                Some(dest) => dest,
+                None => return false,
+            },
+        };
         let mut tile = Vec::new();
         if tile.try_reserve_exact(TOP_W * TOP_H * 4).is_err() {
             return false;
@@ -466,14 +507,14 @@ impl FramebufferRenderer {
 /// None so the caller can count/log it and keep the unfiltered image,
 /// which is what the player showed before offscreen support existed.
 fn apply_filter_rgba(
-    pixels: Vec<u8>,
+    pixels: &[u8],
     width: u32,
     height: u32,
     filter: &Filter,
 ) -> Option<Vec<u8>> {
     match filter {
         Filter::BlurFilter(blur) => crate::offscreen::blur_rgba(
-            &pixels,
+            pixels,
             width,
             height,
             blur.blur_x.to_f32(),
@@ -481,7 +522,7 @@ fn apply_filter_rgba(
             blur.num_passes(),
         ),
         Filter::ColorMatrixFilter(matrix) => {
-            let mut pixels = pixels;
+            let mut pixels = crate::offscreen::try_clone(pixels)?;
             crate::offscreen::apply_color_matrix(&mut pixels, &matrix.matrix);
             Some(pixels)
         }
@@ -910,8 +951,10 @@ impl RenderBackend for FramebufferRenderer {
     ) -> Option<Box<dyn SyncHandle>> {
         // BitmapData.draw: blend over the existing bitmap contents.
         if !self.render_commands_to_bitmap(&handle, &commands, None) {
-            self.frame_stats
-                .bump_unsupported_command("render_offscreen");
+            // Summary stats, not frame stats: this runs outside
+            // submit_frame, whose start-of-frame reset would drop it.
+            self.summary_stats
+                .bump_unsupported_command("render_offscreen failed");
             return None;
         }
         let bitmap = self.bitmap_from_handle(&handle)?;
@@ -919,7 +962,7 @@ impl RenderBackend for FramebufferRenderer {
         bounds.clamp(bitmap.width, bitmap.height);
         if bounds.is_empty() {
             return Some(Box::new(FbSyncHandle {
-                pixels: Vec::new(),
+                pixels: Arc::new(Vec::new()),
                 width_bytes: 0,
             }));
         }
@@ -933,7 +976,7 @@ impl RenderBackend for FramebufferRenderer {
             bounds.height(),
         )?;
         Some(Box::new(FbSyncHandle {
-            pixels,
+            pixels: Arc::new(pixels),
             width_bytes: bounds.width() * 4,
         }))
     }
@@ -976,8 +1019,18 @@ impl RenderBackend for FramebufferRenderer {
         }
         let region =
             crate::offscreen::extract_rgba(&src.rgba, src.width, src.height, sx, sy, sw, sh)?;
-        let filtered = apply_filter_rgba(region, sw, sh, &filter)?;
-        let mut dest_pixels = (*dst.rgba).clone();
+        // Core only calls this for filters `is_filter_supported` accepted,
+        // so a None here is an allocation/size failure, not "unsupported".
+        let Some(filtered) = apply_filter_rgba(&region, sw, sh, &filter) else {
+            self.summary_stats
+                .bump_unsupported_command("apply_filter failed");
+            return None;
+        };
+        let Some(mut dest_pixels) = crate::offscreen::try_clone(&dst.rgba) else {
+            self.summary_stats
+                .bump_unsupported_command("apply_filter failed");
+            return None;
+        };
         crate::offscreen::blit_rgba(
             &mut dest_pixels,
             dst.width,
@@ -989,18 +1042,18 @@ impl RenderBackend for FramebufferRenderer {
             dest_point.1,
         );
         // Core marks the whole destination dirty, so the sync handle
-        // carries the whole bitmap.
-        let sync_pixels = dest_pixels.clone();
+        // carries the whole bitmap, sharing the stored buffer.
+        let dest_pixels = Arc::new(dest_pixels);
         self.update_bitmap_handle(
             &destination,
             FbBitmap {
                 width: dst.width,
                 height: dst.height,
-                rgba: Arc::new(dest_pixels),
+                rgba: Arc::clone(&dest_pixels),
             },
         );
         Some(Box::new(FbSyncHandle {
-            pixels: sync_pixels,
+            pixels: dest_pixels,
             width_bytes: dst.width * 4,
         }))
     }
@@ -1027,7 +1080,7 @@ impl RenderBackend for FramebufferRenderer {
                 let Some(bitmap) = self.bitmap_from_handle(&entry.handle) else {
                     break;
                 };
-                match apply_filter_rgba((*bitmap.rgba).clone(), bitmap.width, bitmap.height, filter)
+                match apply_filter_rgba(&bitmap.rgba, bitmap.width, bitmap.height, filter)
                 {
                     Some(pixels) => self.update_bitmap_handle(
                         &entry.handle,
@@ -1038,12 +1091,28 @@ impl RenderBackend for FramebufferRenderer {
                         },
                     ),
                     None => {
-                        let name = format!("filter {} unsupported", filter.name());
+                        // Supported filters only fail on allocation;
+                        // unsupported ones keep the unfiltered image.
+                        let kind = if matches!(
+                            filter,
+                            Filter::BlurFilter(_) | Filter::ColorMatrixFilter(_)
+                        ) {
+                            "failed"
+                        } else {
+                            "unsupported"
+                        };
+                        let name = format!("filter {} {kind}", filter.name());
                         self.frame_stats.bump_unsupported_command(&name);
                     }
                 }
             }
         }
+        // The GPU path below replaces frame_stats with its own collect
+        // stats; keep the cache entries' unsupported/blend counts (e.g.
+        // "filter Glow unsupported") so they reach the summary log.
+        let cache_unsupported = std::mem::take(&mut self.frame_stats.unsupported);
+        let cache_unsupported_blends =
+            std::mem::take(&mut self.frame_stats.unsupported_blends);
         let collect_start = std::time::Instant::now();
         let mut vertices = std::mem::take(&mut self.gpu_vertices);
         vertices.clear();
@@ -1109,6 +1178,16 @@ impl RenderBackend for FramebufferRenderer {
                 self.gpu_frame_logged = true;
             }
             self.frame_stats = gpu_stats;
+            for (k, v) in &cache_unsupported {
+                *self.frame_stats.unsupported.entry(k.clone()).or_insert(0) += v;
+            }
+            for (k, v) in &cache_unsupported_blends {
+                *self
+                    .frame_stats
+                    .unsupported_blends
+                    .entry(k.clone())
+                    .or_insert(0) += v;
+            }
             self.frame_stats.collect_ms += collect_ms;
             self.frame_stats.gpu_draw_ms += draw_ms;
             self.presents.fetch_add(1, Ordering::Relaxed);
@@ -1151,6 +1230,16 @@ impl RenderBackend for FramebufferRenderer {
             let _ = ctru_sys::GSPGPU_FlushDataCache(buf.as_ptr() as *mut _, buf.len() as u32);
             ctru_sys::gfxScreenSwapBuffers(ctru_sys::GFX_TOP, false);
         }
+        for (k, v) in &cache_unsupported {
+            *self.frame_stats.unsupported.entry(k.clone()).or_insert(0) += v;
+        }
+        for (k, v) in &cache_unsupported_blends {
+            *self
+                .frame_stats
+                .unsupported_blends
+                .entry(k.clone())
+                .or_insert(0) += v;
+        }
         self.presents.fetch_add(1, Ordering::Relaxed);
         self.frames_in_window += 1;
         self.merge_stats();
@@ -1168,8 +1257,20 @@ impl RenderBackend for FramebufferRenderer {
             crate::rlog!("renderer: rejected huge texture {}x{}", w, h);
             return Err(Error::Unimplemented("Texture too large for 3DS".into()));
         }
-        let mut rgba = Vec::new();
         let bytes = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        if self.bitmap_bytes.saturating_add(bytes) > MAX_BITMAP_BYTES {
+            if !self.bitmap_budget_logged {
+                crate::rlog!(
+                    "renderer: bitmap budget exceeded ({} + {} > {}), cache-as-bitmap disabled for new bitmaps",
+                    self.bitmap_bytes,
+                    bytes,
+                    MAX_BITMAP_BYTES
+                );
+                self.bitmap_budget_logged = true;
+            }
+            return Err(Error::Unimplemented("3DS bitmap budget exceeded".into()));
+        }
+        let mut rgba = Vec::new();
         if rgba.try_reserve_exact(bytes).is_err() {
             crate::rlog!("renderer: OOM prevented on texture {}x{}", w, h);
             return Err(Error::Unimplemented("Out of 3DS FCRAM".into()));
@@ -1412,7 +1513,7 @@ impl FramebufferRenderer {
             items.sort_by_key(|(_, v)| std::cmp::Reverse(**v));
             items
                 .into_iter()
-                .take(6)
+                .take(10)
                 .map(|(k, v)| format!("{k}={v}"))
                 .collect::<Vec<_>>()
                 .join(",")

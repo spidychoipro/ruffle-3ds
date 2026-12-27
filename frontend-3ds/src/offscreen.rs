@@ -31,6 +31,16 @@ fn try_vec(len: usize) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+/// Fallible clone for bitmap-sized buffers. `clone()`/`to_vec()` abort the
+/// process on allocation failure, which on the 3DS memory budget turns a
+/// too-large cache bitmap into a crash instead of a skipped filter/draw.
+pub fn try_clone(pixels: &[u8]) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(pixels.len()).ok()?;
+    buf.extend_from_slice(pixels);
+    Some(buf)
+}
+
 /// Box-blur radius for a Flash blur size. `blur_x`/`blur_y` are the full
 /// kernel width in pixels (the wgpu backend uses `full_size = blur`, capped
 /// at 255, with `radius = (full_size - 1) / 2`); a size of 1 or less is a
@@ -105,10 +115,10 @@ pub fn blur_rgba(
     let radius_y = blur_radius(blur_y);
     let passes = passes.min(MAX_BLUR_PASSES);
     if passes == 0 || (radius_x == 0 && radius_y == 0) {
-        return Some(pixels.to_vec());
+        return try_clone(pixels);
     }
     let (width, height) = (width as usize, height as usize);
-    let mut current = pixels.to_vec();
+    let mut current = try_clone(pixels)?;
     let mut next = try_vec(len)?;
     for _ in 0..passes {
         blur_axis(&current, &mut next, width, height, radius_x, true);
@@ -195,21 +205,25 @@ pub fn blit_rgba(
 ) {
     if dest.len() != checked_len(dest_width, dest_height).unwrap_or(usize::MAX)
         || src.len() != checked_len(src_width, src_height).unwrap_or(usize::MAX)
+        || dest_width > i32::MAX as u32
+        || dest_height > i32::MAX as u32
+        || src_width > i32::MAX as u32
+        || src_height > i32::MAX as u32
     {
         return;
     }
     for row in 0..src_height as i32 {
-        let dy = dest_y + row;
+        let dy = dest_y.saturating_add(row);
         if dy < 0 || dy >= dest_height as i32 {
             continue;
         }
         for col in 0..src_width as i32 {
-            let dx = dest_x + col;
+            let dx = dest_x.saturating_add(col);
             if dx < 0 || dx >= dest_width as i32 {
                 continue;
             }
-            let src_idx = ((row as u32 * src_width + col as u32) * 4) as usize;
-            let dst_idx = ((dy as u32 * dest_width + dx as u32) * 4) as usize;
+            let src_idx = (row as usize * src_width as usize + col as usize) * 4;
+            let dst_idx = (dy as usize * dest_width as usize + dx as usize) * 4;
             dest[dst_idx..dst_idx + 4].copy_from_slice(&src[src_idx..src_idx + 4]);
         }
     }
@@ -284,5 +298,10 @@ mod tests {
         blit_rgba(&mut dest, 2, 2, &region, 1, 2, 0, 1);
         assert_eq!(&dest[8..12], &[1, 1, 1, 255]);
         assert_eq!(&dest[0..4], &[0, 0, 0, 0]);
+        // Negative destination offsets clip instead of wrapping.
+        let mut dest = vec![0u8; 2 * 2 * 4];
+        blit_rgba(&mut dest, 2, 2, &src, 2, 2, -1, -1);
+        assert_eq!(&dest[0..4], &[3, 3, 3, 255]);
+        assert_eq!(&dest[4..8], &[0, 0, 0, 0]);
     }
 }
