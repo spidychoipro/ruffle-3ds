@@ -1,9 +1,11 @@
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::input_profile::{
+    ALL_PAD_BUTTONS, FlashKey, InputProfile, KeysDown, PadButton, text_for,
+};
 use crate::pointer_input::{Event as PointerEvent, Mode, Pointer, Sample};
 use crate::renderer::{self, FramebufferRenderer};
 use ctru::console::Console;
@@ -11,7 +13,9 @@ use ctru::os::MemRegion;
 use ctru::prelude::*;
 use ruffle_core::backend::locale::DeterministicLocaleBackend;
 use ruffle_core::backend::log::LogBackend;
-use ruffle_core::events::{GamepadButton, KeyCode, MouseButton, PlayerEvent};
+use ruffle_core::events::{
+    KeyDescriptor, KeyLocation, LogicalKey, MouseButton, NamedKey, PhysicalKey, PlayerEvent,
+};
 use ruffle_core::tag_utils::SwfMovieData;
 use ruffle_core::{FloatDuration, PlayerBuilder, TickMode};
 use ruffle_render::backend::ViewportDimensions;
@@ -26,31 +30,25 @@ const MAX_TICK_MS: f64 = 100.0;
 const VIEW_W: f64 = 400.0;
 const VIEW_H: f64 = 240.0;
 
-/// One gamepad button can be driven by several physical keys. State is tracked
-/// per gamepad button so releasing one key does not release a button that is
-/// still held by another key (for example D-Pad up + CirclePad up).
-const BUTTON_KEYS: &[(GamepadButton, &[KeyPad])] = &[
-    (GamepadButton::South, &[KeyPad::A]),
-    (GamepadButton::East, &[KeyPad::B]),
-    (GamepadButton::North, &[KeyPad::X]),
-    (GamepadButton::West, &[KeyPad::Y]),
-    (GamepadButton::LeftTrigger, &[KeyPad::L]),
-    (GamepadButton::RightTrigger, &[KeyPad::R]),
-    (GamepadButton::Select, &[KeyPad::SELECT]),
-    (GamepadButton::Start, &[KeyPad::START]),
-    (GamepadButton::DPadUp, &[KeyPad::DPAD_UP, KeyPad::CPAD_UP]),
-    (
-        GamepadButton::DPadDown,
-        &[KeyPad::DPAD_DOWN, KeyPad::CPAD_DOWN],
-    ),
-    (
-        GamepadButton::DPadLeft,
-        &[KeyPad::DPAD_LEFT, KeyPad::CPAD_LEFT],
-    ),
-    (
-        GamepadButton::DPadRight,
-        &[KeyPad::DPAD_RIGHT, KeyPad::CPAD_RIGHT],
-    ),
+/// HID bit for each profile-mappable button. SELECT and touch are
+/// frontend controls (cursor mode / file list), not profile inputs, so
+/// they are deliberately absent here; see `input_profile`.
+const PAD_BUTTON_KEYS: [(PadButton, KeyPad); ALL_PAD_BUTTONS.len()] = [
+    (PadButton::DPadUp, KeyPad::DPAD_UP),
+    (PadButton::DPadDown, KeyPad::DPAD_DOWN),
+    (PadButton::DPadLeft, KeyPad::DPAD_LEFT),
+    (PadButton::DPadRight, KeyPad::DPAD_RIGHT),
+    (PadButton::CPadUp, KeyPad::CPAD_UP),
+    (PadButton::CPadDown, KeyPad::CPAD_DOWN),
+    (PadButton::CPadLeft, KeyPad::CPAD_LEFT),
+    (PadButton::CPadRight, KeyPad::CPAD_RIGHT),
+    (PadButton::A, KeyPad::A),
+    (PadButton::B, KeyPad::B),
+    (PadButton::X, KeyPad::X),
+    (PadButton::Y, KeyPad::Y),
+    (PadButton::L, KeyPad::L),
+    (PadButton::R, KeyPad::R),
+    (PadButton::Start, KeyPad::START),
 ];
 
 fn menu_combo(keys: KeyPad) -> bool {
@@ -64,7 +62,10 @@ fn pointer_click(keys: KeyPad) -> bool {
 type Cursor = Arc<Mutex<Option<(f32, f32)>>>;
 
 struct InputState {
-    buttons_down: [bool; BUTTON_KEYS.len()],
+    /// Flash keys currently reported down, tracked per key (not per
+    /// physical button) so a key shared by two buttons stays down
+    /// until both are released.
+    keys_down: KeysDown,
     blocked_keys: KeyPad,
     pointer: Pointer,
     click_watch: u8,
@@ -74,7 +75,7 @@ struct InputState {
 impl InputState {
     fn new() -> Self {
         Self {
-            buttons_down: [false; BUTTON_KEYS.len()],
+            keys_down: KeysDown::default(),
             blocked_keys: KeyPad::empty(),
             pointer: Pointer::default(),
             click_watch: 0,
@@ -141,6 +142,7 @@ pub fn run() {
         cursor: 0,
         dev_mode: Path::new(DEV_FLAG).exists(),
         show_perf: false,
+        input_profile: InputProfile::default(),
         fatal: None,
     };
 
@@ -308,6 +310,7 @@ struct App<'a> {
     cursor: usize,
     dev_mode: bool,
     show_perf: bool,
+    input_profile: InputProfile,
     fatal: Option<String>,
 }
 
@@ -923,7 +926,6 @@ impl<'a> App<'a> {
                 Arc::clone(&presents),
             ))
             .with_viewport_dimensions(VIEW_W as u32, VIEW_H as u32, 1.0)
-            .with_gamepad_button_mapping(gamepad_mapping())
             .with_tick_mode(TickMode::ConstantRate)
             .with_autoplay(true);
         match crate::audio::NdspAudioBackend::new() {
@@ -977,12 +979,12 @@ impl<'a> App<'a> {
                 crate::ui_text::draw_text(
                     &mut fb,
                     8.0,
-                    66.0,
+                    64.0,
                     12.0,
                     if mode == Mode::Cursor {
-                        "CURSOR: Circle Pad aims"
+                        "CURSOR: Circle Pad aims, A/R click"
                     } else {
-                        "MOVEMENT: Circle Pad moves"
+                        "MOVEMENT: buttons send keys"
                     },
                     (190, 190, 190),
                 );
@@ -990,30 +992,46 @@ impl<'a> App<'a> {
                     &mut fb,
                     8.0,
                     84.0,
-                    12.0,
-                    "Touch: enter cursor mode / aim",
-                    (190, 190, 190),
-                );
-                crate::ui_text::draw_text(
-                    &mut fb,
-                    8.0,
-                    102.0,
                     13.0,
-                    "A or R: click / hold to drag",
+                    self.input_profile.name(),
                     (235, 220, 120),
                 );
                 crate::ui_text::draw_text(
                     &mut fb,
                     8.0,
-                    122.0,
-                    13.0,
+                    104.0,
+                    11.0,
+                    self.input_profile.summary(),
+                    (200, 220, 255),
+                );
+                crate::ui_text::draw_text(
+                    &mut fb,
+                    8.0,
+                    124.0,
+                    12.0,
+                    "L+R: next input profile (movement)",
+                    (235, 220, 120),
+                );
+                crate::ui_text::draw_text(
+                    &mut fb,
+                    8.0,
+                    144.0,
+                    12.0,
+                    "Touch: cursor mode / aim",
+                    (190, 190, 190),
+                );
+                crate::ui_text::draw_text(
+                    &mut fb,
+                    8.0,
+                    162.0,
+                    12.0,
                     "SELECT: movement / hide cursor",
                     (190, 190, 190),
                 );
                 crate::ui_text::draw_text(
                     &mut fb,
                     8.0,
-                    142.0,
+                    180.0,
                     12.0,
                     "SELECT+START: file list",
                     (190, 190, 190),
@@ -1024,7 +1042,7 @@ impl<'a> App<'a> {
                     } else {
                         "Dev: perf overlay off (file log)"
                     };
-                    crate::ui_text::draw_text(&mut fb, 8.0, 166.0, 11.0, status, (150, 170, 150));
+                    crate::ui_text::draw_text(&mut fb, 8.0, 204.0, 11.0, status, (150, 170, 150));
                 }
                 let _ = ctru_sys::GSPGPU_FlushDataCache(buf.as_ptr() as *mut _, buf.len() as u32);
                 ctru_sys::gfxScreenSwapBuffers(ctru_sys::GFX_BOTTOM, false);
@@ -1088,6 +1106,24 @@ impl<'a> App<'a> {
                 return;
             }
             menu_was_held = menu_held;
+            // L+R pressed in the same frame cycles the input profile.
+            // Movement mode only: in cursor mode R is a mouse click,
+            // so SELECT back to movement first. Holding one trigger
+            // and then pressing the other does not cycle, so staggered
+            // Shift+Ctrl (or Space+E in dual profiles) still reaches
+            // the game; only a same-frame press is the chord.
+            if input.pointer.mode == Mode::Movement
+                && down.contains(KeyPad::L)
+                && down.contains(KeyPad::R)
+            {
+                release_gamepad(&mut player, &mut input);
+                // Buttons held through the switch must not fire under
+                // the new profile until they are released.
+                input.blocked_keys |= held;
+                self.input_profile = self.input_profile.next_profile();
+                rlog!("input: profile -> {}", self.input_profile.name());
+                self.draw_bottom_game_ui(name, self.show_perf, input.pointer.mode);
+            }
             let (sx, sy) = self.hid.circlepad_position();
             let click_held = pointer_click(held);
             let sample = Sample {
@@ -1137,7 +1173,7 @@ impl<'a> App<'a> {
             if let Ok(mut visible) = cursor.lock() {
                 *visible = update.visible;
             }
-            sends_gamepad_state(&mut player, &mut input, held);
+            sends_gamepad_state(&mut player, &mut input, self.input_profile, held);
             let watch = self.dev_mode && input.click_watch > 0;
             if watch {
                 rlog!("click-watch: tick begin frame={:?}", player.current_frame());
@@ -1388,23 +1424,6 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-fn gamepad_mapping() -> HashMap<GamepadButton, KeyCode> {
-    HashMap::from([
-        (GamepadButton::South, KeyCode::ENTER),
-        (GamepadButton::East, KeyCode::ESCAPE),
-        (GamepadButton::North, KeyCode::X),
-        (GamepadButton::West, KeyCode::Y),
-        (GamepadButton::LeftTrigger, KeyCode::SHIFT),
-        (GamepadButton::RightTrigger, KeyCode::CONTROL),
-        (GamepadButton::Start, KeyCode::ENTER),
-        (GamepadButton::Select, KeyCode::ESCAPE),
-        (GamepadButton::DPadUp, KeyCode::UP),
-        (GamepadButton::DPadDown, KeyCode::DOWN),
-        (GamepadButton::DPadLeft, KeyCode::LEFT),
-        (GamepadButton::DPadRight, KeyCode::RIGHT),
-    ])
-}
-
 #[derive(Default)]
 struct FrameMetrics {
     ticks: u32,
@@ -1437,37 +1456,178 @@ fn seed_input_state(input: &mut InputState, held: KeyPad) {
         .seed(pointer_click(held), held.contains(KeyPad::TOUCH));
 }
 
-fn release_gamepad(player: &mut ruffle_core::Player, input: &mut InputState) {
-    for (index, (button, _)) in BUTTON_KEYS.iter().enumerate() {
-        if input.buttons_down[index] {
-            player.handle_event(PlayerEvent::GamepadButtonUp { button: *button });
-        }
+/// Keyboard descriptor for a profile key, as a desktop frontend
+/// would report it. Core derives the Flash key code from the logical
+/// key, so letters use lowercase `Character` (unshifted) and Space is
+/// `Character(' ')`, matching winit's reporting.
+fn descriptor_for(key: FlashKey) -> KeyDescriptor {
+    let (physical_key, logical_key, key_location) = match key {
+        FlashKey::Up => (
+            PhysicalKey::ArrowUp,
+            LogicalKey::Named(NamedKey::ArrowUp),
+            KeyLocation::Standard,
+        ),
+        FlashKey::Down => (
+            PhysicalKey::ArrowDown,
+            LogicalKey::Named(NamedKey::ArrowDown),
+            KeyLocation::Standard,
+        ),
+        FlashKey::Left => (
+            PhysicalKey::ArrowLeft,
+            LogicalKey::Named(NamedKey::ArrowLeft),
+            KeyLocation::Standard,
+        ),
+        FlashKey::Right => (
+            PhysicalKey::ArrowRight,
+            LogicalKey::Named(NamedKey::ArrowRight),
+            KeyLocation::Standard,
+        ),
+        FlashKey::Enter => (
+            PhysicalKey::Enter,
+            LogicalKey::Named(NamedKey::Enter),
+            KeyLocation::Standard,
+        ),
+        FlashKey::Escape => (
+            PhysicalKey::Escape,
+            LogicalKey::Named(NamedKey::Escape),
+            KeyLocation::Standard,
+        ),
+        FlashKey::Space => (
+            PhysicalKey::Space,
+            LogicalKey::Character(' '),
+            KeyLocation::Standard,
+        ),
+        FlashKey::Shift => (
+            PhysicalKey::ShiftLeft,
+            LogicalKey::Named(NamedKey::Shift),
+            KeyLocation::Left,
+        ),
+        FlashKey::Control => (
+            PhysicalKey::ControlLeft,
+            LogicalKey::Named(NamedKey::Control),
+            KeyLocation::Left,
+        ),
+        FlashKey::A => (
+            PhysicalKey::KeyA,
+            LogicalKey::Character('a'),
+            KeyLocation::Standard,
+        ),
+        FlashKey::D => (
+            PhysicalKey::KeyD,
+            LogicalKey::Character('d'),
+            KeyLocation::Standard,
+        ),
+        FlashKey::E => (
+            PhysicalKey::KeyE,
+            LogicalKey::Character('e'),
+            KeyLocation::Standard,
+        ),
+        FlashKey::P => (
+            PhysicalKey::KeyP,
+            LogicalKey::Character('p'),
+            KeyLocation::Standard,
+        ),
+        FlashKey::S => (
+            PhysicalKey::KeyS,
+            LogicalKey::Character('s'),
+            KeyLocation::Standard,
+        ),
+        FlashKey::W => (
+            PhysicalKey::KeyW,
+            LogicalKey::Character('w'),
+            KeyLocation::Standard,
+        ),
+        FlashKey::X => (
+            PhysicalKey::KeyX,
+            LogicalKey::Character('x'),
+            KeyLocation::Standard,
+        ),
+        FlashKey::Y => (
+            PhysicalKey::KeyY,
+            LogicalKey::Character('y'),
+            KeyLocation::Standard,
+        ),
+        FlashKey::Z => (
+            PhysicalKey::KeyZ,
+            LogicalKey::Character('z'),
+            KeyLocation::Standard,
+        ),
+    };
+    KeyDescriptor {
+        physical_key,
+        logical_key,
+        key_location,
     }
-    input.buttons_down.fill(false);
 }
 
-fn sends_gamepad_state(player: &mut ruffle_core::Player, input: &mut InputState, held: KeyPad) {
+/// Release every Flash key currently reported down. Name kept from
+/// the gamepad-mapping era; keys are now sent directly (see
+/// `sends_gamepad_state`).
+fn release_gamepad(player: &mut ruffle_core::Player, input: &mut InputState) {
+    for key in input.keys_down.iter() {
+        player.handle_event(PlayerEvent::KeyUp {
+            key: descriptor_for(key),
+        });
+    }
+    input.keys_down = KeysDown::default();
+}
+
+/// Send key down/up events for the difference between the keys the
+/// active profile wants down this frame and the keys already down.
+///
+/// Keys go through `PlayerEvent::KeyDown` directly instead of the
+/// builder-time gamepad mapping: that mapping is fixed when the player
+/// is built and has too few buttons for two independent axes, so it
+/// cannot express runtime-switchable profiles. Printable keys also
+/// send `TextInput`, like the desktop frontend, because AS2
+/// `keyPress "<Space>"` / `keyPress "z"` handlers only fire from text
+/// input.
+fn sends_gamepad_state(
+    player: &mut ruffle_core::Player,
+    input: &mut InputState,
+    profile: InputProfile,
+    held: KeyPad,
+) {
     input.blocked_keys &= held;
     let mut effective = held & !input.blocked_keys & !KeyPad::SELECT;
     if input.pointer.mode == Mode::Cursor {
+        // Circle Pad aims and A/R click, so they must not also send
+        // keys. L is suppressed too, except in the Mouse profile
+        // where Shift+click is the point of the profile.
         effective &= !(KeyPad::CPAD_UP
             | KeyPad::CPAD_DOWN
             | KeyPad::CPAD_LEFT
             | KeyPad::CPAD_RIGHT
             | KeyPad::A
-            | KeyPad::L
             | KeyPad::R);
-    }
-    for (index, (button, keys)) in BUTTON_KEYS.iter().enumerate() {
-        let is_down = keys.iter().any(|key| effective.contains(*key));
-        let was_down = input.buttons_down[index];
-        if is_down && !was_down {
-            player.handle_event(PlayerEvent::GamepadButtonDown { button: *button });
-        } else if !is_down && was_down {
-            player.handle_event(PlayerEvent::GamepadButtonUp { button: *button });
+        if profile != InputProfile::Mouse {
+            effective &= !KeyPad::L;
         }
-        input.buttons_down[index] = is_down;
     }
+    let wanted = profile.keys_for(
+        PAD_BUTTON_KEYS
+            .iter()
+            .filter(|(_, key)| effective.contains(*key))
+            .map(|(button, _)| *button),
+    );
+    for key in wanted.iter() {
+        if !input.keys_down.contains(key) {
+            player.handle_event(PlayerEvent::KeyDown {
+                key: descriptor_for(key),
+            });
+            if let Some(codepoint) = text_for(key) {
+                player.handle_event(PlayerEvent::TextInput { codepoint });
+            }
+        }
+    }
+    for key in input.keys_down.iter() {
+        if !wanted.contains(key) {
+            player.handle_event(PlayerEvent::KeyUp {
+                key: descriptor_for(key),
+            });
+        }
+    }
+    input.keys_down = wanted;
 }
 
 fn send_pointer_event(player: &mut ruffle_core::Player, event: PointerEvent) {
