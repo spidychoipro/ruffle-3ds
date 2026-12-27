@@ -1090,6 +1090,23 @@ impl<'a> App<'a> {
         let mut sim_clock_ms = 0.0f64;
         let mut frames_since_render = 0u32;
         let mut loop_count = 0u64;
+        // Render-bound escalation. Evidence (고향만두, Azahar App 4 FPS,
+        // first render frame 8 -> 9 -> 10 across fixes, nested clip moving
+        // while the main timeline crawls): the steady state is exactly
+        // one movie frame per host loop. The guest clock under-reports
+        // real loop duration when the loop blocks in HLE services
+        // (C3D_FrameBegin sync, vblank wait, SD log opens, audio), so
+        // owed_ms stays at one frame no matter how long the loop really
+        // took, and every schedule-based fix only moved the first frame.
+        // A fast host is distinguishable: it produces chunks==0 loops
+        // between single-frame loops. If single-frame render loops repeat
+        // with no idle loop between them, the host loop period is at
+        // least one movie frame and the clock cannot be trusted to say
+        // by how much, so escalate frames per loop until the timeline
+        // actually progresses. Reaching later scenes beats exact speed
+        // on a host that cannot render at movie rate anyway.
+        let mut single_frame_render_loops = 0u32;
+        let max_min_chunks = ((60.0 / player.frame_rate().max(1.0)).ceil() as u32).clamp(1, 5);
         let mut logged_first_render = false;
 
         loop {
@@ -1197,11 +1214,31 @@ impl<'a> App<'a> {
             // call is exactly one movie frame. Timers get the owed
             // time once, and a single tick(0) services audio/sockets
             // and applies skew at most once per loop.
-            let chunks = if player.is_playing() {
+            let owed_chunks = if player.is_playing() {
                 ((owed_ms / frame_ms).round() as i64).clamp(0, i64::from(MAX_CATCHUP_FRAMES))
                     as u32
             } else {
                 0
+            };
+            // Escalated minimum: 4+ consecutive single-frame render loops
+            // -> at least 2 frames/loop, 8+ -> 3, 12+ -> 4, 16+ -> cap.
+            // Any idle (chunks==0) loop resets this below, so a host that
+            // keeps up never escalates.
+            let min_chunks = if single_frame_render_loops >= 16 {
+                max_min_chunks
+            } else if single_frame_render_loops >= 12 {
+                4.min(max_min_chunks)
+            } else if single_frame_render_loops >= 8 {
+                3.min(max_min_chunks)
+            } else if single_frame_render_loops >= 4 {
+                2.min(max_min_chunks)
+            } else {
+                1
+            };
+            let chunks = if player.is_playing() && owed_chunks >= 1 {
+                owed_chunks.max(min_chunks)
+            } else {
+                owed_chunks
             };
             let mut ticked_ms = 0.0;
             if chunks == 0 {
@@ -1221,7 +1258,13 @@ impl<'a> App<'a> {
                 }
                 player.update_timers(FloatDuration::from_millis(ticked_ms));
                 player.tick(FloatDuration::from_millis(0.0));
-                sim_clock_ms += ticked_ms;
+                // Only the clock-owed portion advances the schedule.
+                // Escalated frames correct a clock that under-reported
+                // real loop time; counting them would put sim ahead of
+                // target, force an idle loop next iteration, reset the
+                // escalation, and average back to one frame per loop --
+                // the exact 8 -> 9 -> 10 pattern this fixes.
+                sim_clock_ms += frame_ms * f64::from(owed_chunks.min(chunks));
                 // Debt beyond the catch-up cap (long suspend/hitch):
                 // resync instead of spiralling for minutes. Debt inside
                 // the cap is never dropped.
@@ -1257,11 +1300,17 @@ impl<'a> App<'a> {
             // Tick-only loops are short, so the schedule is recovered
             // and the next render draws the latest frame.
             let behind = behind_ms > frame_ms;
-            let skip_render = behind
-                && logged_first_render
+            // While escalated, render only every other loop: full
+            // tessellation/collect every loop is what makes the loop
+            // render-bound in the first place.
+            let escalated = min_chunks > 1 && owed_chunks == 1;
+            let skip_render = logged_first_render
                 && frames_since_render < 48
-                && !pointer_dirty;
+                && !pointer_dirty
+                && (behind || (escalated && loop_count % 2 == 1));
+            let mut rendered_this_loop = false;
             if (player.needs_render() || pointer_dirty) && !skip_render {
+                rendered_this_loop = true;
                 renders_skipped_in_a_row = 0;
                 frames_since_render = 0;
                 if watch {
@@ -1286,6 +1335,18 @@ impl<'a> App<'a> {
             input.click_watch = input.click_watch.saturating_sub(1);
             let render_elapsed_ms = render_start.elapsed().as_secs_f64() * 1000.0;
             metrics.render_ms += render_elapsed_ms;
+            // Escalation bookkeeping: count consecutive loops that owed
+            // exactly one frame and rendered (or would have rendered --
+            // escalated skip loops still count, otherwise skipping render
+            // would reset the very escalation that caused the skip).
+            // An idle loop (owed 0) proves the host keeps up: reset.
+            // Owed >= 2 proves the clock is reporting real debt: reset,
+            // the schedule alone is sufficient then.
+            if owed_chunks == 1 && (rendered_this_loop || escalated) {
+                single_frame_render_loops = single_frame_render_loops.saturating_add(1);
+            } else if owed_chunks != 1 {
+                single_frame_render_loops = 0;
+            }
 
             #[cfg(feature = "pointer-test")]
             for (index, second) in [17.0, 20.0, 25.0].into_iter().enumerate() {
@@ -1314,22 +1375,30 @@ impl<'a> App<'a> {
             }
 
             let wait_start = Instant::now();
-            // Waiting for vblank after an already-overlong loop only
-            // adds latency (and in an emulator can pace the loop to the
-            // emulated refresh); only pace when ahead of schedule.
-            if !behind {
-                self.gfx.wait_for_vblank();
+            // No vblank wait in the game loop. GPU submission already
+            // syncs in C3D_FrameBegin(C3D_FRAME_SYNCDRAW); waiting for
+            // vblank as well double-paces every loop to the emulated
+            // refresh and blocks in an HLE service while the guest
+            // clock stands still -- one of the ways a 250ms real loop
+            // reports as one movie frame owed. Pace only a truly idle
+            // loop (nothing owed, nothing rendered) with a short sleep
+            // so a fast host does not spin.
+            if owed_chunks == 0 && !rendered_this_loop {
+                std::thread::sleep(Duration::from_millis(1));
             }
             metrics.wait_ms += wait_start.elapsed().as_secs_f64() * 1000.0;
             metrics.real_ms += frame_start.elapsed().as_secs_f64() * 1000.0;
             loop_count += 1;
-            if loop_count <= 20 {
+            if loop_count <= 60 || loop_count % 30 == 0 {
                 rlog!(
-                    "loop: #{} frame={:?} elapsed={:.1}ms chunks={} tick={:.1}ms render={:.1}ms behind={:.1}ms skipped={}",
+                    "loop: #{} frame={:?} elapsed={:.1}ms owed={} chunks={} min={} single={} tick={:.1}ms render={:.1}ms behind={:.1}ms skipped={}",
                     loop_count,
                     player.current_frame(),
                     elapsed_ms,
+                    owed_chunks,
                     chunks,
+                    min_chunks,
+                    single_frame_render_loops,
                     tick_elapsed_ms,
                     render_elapsed_ms,
                     behind_ms,
