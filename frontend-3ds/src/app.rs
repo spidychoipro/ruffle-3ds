@@ -1170,14 +1170,40 @@ impl<'a> App<'a> {
                 rlog!("loop: first tick begin frame={:?} dt_ms={:.2}", player.current_frame(), dt_ms);
             }
             let tick_start = Instant::now();
-            player.tick(FloatDuration::from_millis(dt_ms));
+            // Split dt into frame-sized chunks and tick once per chunk.
+            // A single tick(dt) does NOT guarantee dt worth of frames:
+            // the core caps frames per tick with a heuristic based on
+            // average run_frame() cost (clamped to 1..=5) and then
+            // resets its accumulator, discarding the remaining debt.
+            // On a slow host that heuristic drops to 1, so the timeline
+            // advances one frame per host loop (~4fps in Azahar) no
+            // matter how large dt is: short looping clips repeat while
+            // the main timeline never reaches later frames (e.g. the
+            // character clip at frame 41 of a 12fps intro). Each
+            // frame-sized chunk tick runs at least one frame, so owed
+            // frames actually execute; rendering still happens once,
+            // drawing only the latest frame. Bounded two ways: at most
+            // 8 chunks, and stop early if ticking already took longer
+            // than the previous loop (dropping the rest of the debt
+            // instead of spiralling when run_frame() itself is slow).
+            let chunks = ((dt_ms / frame_ms).ceil() as u32).clamp(1, 8);
+            let chunk_ms = dt_ms / f64::from(chunks);
+            let tick_budget_ms = elapsed_ms.max(frame_ms * 2.0);
+            let mut ticked_ms = 0.0;
+            for _ in 0..chunks {
+                player.tick(FloatDuration::from_millis(chunk_ms));
+                ticked_ms += chunk_ms;
+                if tick_start.elapsed().as_secs_f64() * 1000.0 > tick_budget_ms {
+                    break;
+                }
+            }
             metrics.tick_ms += tick_start.elapsed().as_secs_f64() * 1000.0;
             metrics.ticks += 1;
             if !logged_first_tick {
                 rlog!("loop: first tick end frame={:?}", player.current_frame());
                 logged_first_tick = true;
             }
-            metrics.simulated_ms += dt_ms;
+            metrics.simulated_ms += ticked_ms;
             if let Some(f) = player.current_frame() {
                 metrics.frame_min = Some(metrics.frame_min.map_or(f, |m| m.min(f)));
                 metrics.frame_max = Some(metrics.frame_max.map_or(f, |m| m.max(f)));
