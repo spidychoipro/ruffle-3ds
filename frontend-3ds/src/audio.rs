@@ -53,14 +53,10 @@ unsafe extern "C" {
 }
 
 fn log(msg: &str) {
-    let _ = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("/3ds/ruffle/run.log")
-        .and_then(|mut f| {
-            use std::io::Write;
-            writeln!(f, "{msg}")
-        });
+    // Share the app's buffered log handle. Opening/appending/closing
+    // the SD file per line blocked the mixer thread in filesystem
+    // HLE (register/start/csnd lines), delaying ring refills.
+    crate::app::log_to_file(msg);
 }
 
 static REGISTER_CALLS: AtomicU32 = AtomicU32::new(0);

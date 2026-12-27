@@ -28,7 +28,7 @@ pub struct Sample {
 
 #[derive(Debug)]
 pub struct Update {
-    pub events: [Option<Event>; 3],
+    pub events: [Option<Event>; 4],
     pub visible: Option<(f32, f32)>,
     pub dirty: bool,
     pub mode_changed: bool,
@@ -39,6 +39,7 @@ pub struct Pointer {
     pub mode: Mode,
     position: (f64, f64),
     down: bool,
+    touch_down: bool,
     block_click: bool,
     block_touch: bool,
 }
@@ -49,6 +50,7 @@ impl Default for Pointer {
             mode: Mode::Movement,
             position: (200.0, 120.0),
             down: false,
+            touch_down: false,
             block_click: false,
             block_touch: false,
         }
@@ -77,9 +79,9 @@ impl Pointer {
             sample.touch = None;
         }
 
-        let mut events = [None; 3];
+        let mut events = [None; 4];
         let mut n = 0usize;
-        let mut push = |e: Event, events: &mut [Option<Event>; 3], n: &mut usize| {
+        let mut push = |e: Event, events: &mut [Option<Event>; 4], n: &mut usize| {
             if *n < events.len() {
                 events[*n] = Some(e);
                 *n += 1;
@@ -101,6 +103,7 @@ impl Pointer {
                 push(Event::Leave, &mut events, &mut n);
             }
             self.down = false;
+            self.touch_down = false;
         } else {
             if let Some((x, y)) = sample.touch {
                 self.mode = Mode::Cursor;
@@ -125,6 +128,36 @@ impl Pointer {
                         &mut n,
                     );
                 }
+                // A touch press is a real mouse press, and releasing the
+                // touch is the release. Flash buttons fire on(release),
+                // so aim-only touch could never activate the start
+                // button without a second, undiscoverable A/R press.
+                // A/R remains available for stick-aimed clicks/drags.
+                if sample.touch.is_some() && !self.touch_down && !self.down {
+                    if !moved {
+                        push(
+                            Event::Move(self.position.0, self.position.1),
+                            &mut events,
+                            &mut n,
+                        );
+                    }
+                    push(
+                        Event::Down(self.position.0, self.position.1),
+                        &mut events,
+                        &mut n,
+                    );
+                    self.down = true;
+                    self.touch_down = true;
+                }
+                if sample.touch.is_none() && self.touch_down && self.down {
+                    push(
+                        Event::Up(self.position.0, self.position.1),
+                        &mut events,
+                        &mut n,
+                    );
+                    self.down = false;
+                    self.touch_down = false;
+                }
                 if sample.click_down && !self.down {
                     // Make sure hit-test sees the current position before the press.
                     if !moved {
@@ -141,7 +174,7 @@ impl Pointer {
                     );
                     self.down = true;
                 }
-                if (sample.click_up || (!sample.click && self.down)) && self.down {
+                if (sample.click_up || (!sample.click && self.down)) && self.down && !self.touch_down {
                     push(
                         Event::Up(self.position.0, self.position.1),
                         &mut events,
@@ -160,5 +193,39 @@ impl Pointer {
                 .then_some((self.position.0 as f32, self.position.1 as f32)),
             dirty: mode_changed || self.position != old_position || self.down != was_down || n > 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn touch(x: u16, y: u16) -> Sample {
+        Sample { touch: Some((x, y)), ..Default::default() }
+    }
+
+    #[test]
+    fn touch_press_and_release_is_a_click() {
+        // Flash on(release) buttons (e.g. a start button) need Down+Up.
+        let mut p = Pointer::default();
+        let down = p.update(touch(252, 195), 0.016);
+        assert_eq!(p.mode, Mode::Cursor);
+        assert!(down.events.iter().flatten().any(|e| matches!(e, Event::Down(..))));
+        let up = p.update(Sample::default(), 0.016);
+        assert!(up.events.iter().flatten().any(|e| matches!(e, Event::Up(..))));
+    }
+
+    #[test]
+    fn touch_position_maps_to_top_screen() {
+        let mut p = Pointer::default();
+        let u = p.update(touch(319, 239), 0.016);
+        assert_eq!(u.visible, Some((399.0, 239.0)));
+    }
+
+    #[test]
+    fn movement_mode_click_does_not_press() {
+        let mut p = Pointer::default();
+        let u = p.update(Sample { click: true, click_down: true, ..Default::default() }, 0.016);
+        assert!(u.events.iter().flatten().all(|e| !matches!(e, Event::Down(..))));
     }
 }

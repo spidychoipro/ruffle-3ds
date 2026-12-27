@@ -13,19 +13,38 @@ use ruffle_core::backend::locale::DeterministicLocaleBackend;
 use ruffle_core::backend::log::LogBackend;
 use ruffle_core::events::{GamepadButton, KeyCode, MouseButton, PlayerEvent};
 use ruffle_core::tag_utils::SwfMovieData;
-use ruffle_core::{FloatDuration, PlayerBuilder, TickMode};
+use ruffle_core::{FloatDuration, LoadBehavior, PlayerBuilder, TickMode};
 use ruffle_render::backend::ViewportDimensions;
 
 const SWF_DIR: &str = "/3ds/ruffle";
+/// Other common SD-card locations users drop SWF files into. The launcher
+/// root list aggregates SWFs found directly in these folders (shown with a
+/// `folder/` prefix) so a game placed at e.g. sdmc:/sfw/mandu.swf or
+/// sdmc:/swf/game.swf is visible without moving it into /3ds/ruffle first.
+/// Missing folders are ignored silently; this is generic path discovery,
+/// not a per-game special case.
+const EXTRA_SWF_DIRS: &[&str] = &["/", "/sfw", "/swf", "/flash", "/3ds/flash"];
 const LOG_FILE: &str = "/3ds/ruffle/run.log";
 const AUTO_FILE: &str = "/3ds/ruffle/auto";
 const DEV_FLAG: &str = "/3ds/ruffle/dev";
 const DIAG_FLAG: &str = "/3ds/ruffle/diag";
 const PAGE_SIZE: usize = 7;
-// Cap only guards suspend/hitch. A 100ms cap made slow hosts run the
-// movie at a fraction of real time: nested clips looped visibly while the
-// main timeline never reached the next scene (intro segment repeating).
-const MAX_TICK_MS: f64 = 500.0;
+// Max movie frames executed in one host loop while catching up to the
+// absolute schedule. This bounds input latency without ever discarding
+// owed frames inside the cap: a slow host still advances the timeline by
+// up to this many frames per loop, so scenes always reach later frames
+// instead of nested clips repeating while the main timeline crawls.
+// 4, not 12: the first loop (preload + first tessellation + sound
+// registration) took 1.35s in the 고향만두 Azahar log, and a 12-frame
+// catch-up burst then jumped frame 2 -> 13 in one loop and 13 -> 18
+// in the next. Bursting a second of movie time into ~50ms of real
+// time desyncs timeline/event audio (sounds start and are stopped
+// or enveloped before the mixer thread ever mixes them: BGM silent)
+// and skips the intro the user is watching. 4 frames still covers a
+// 333ms host loop at 12fps; slower hosts run in slow motion but
+// always progress, and excess debt is dropped below instead of
+// being repaid as repeated bursts.
+const MAX_CATCHUP_FRAMES: u32 = 4;
 const VIEW_W: f64 = 400.0;
 const VIEW_H: f64 = 240.0;
 
@@ -461,54 +480,83 @@ impl<'a> App<'a> {
 
     fn refresh_entries(&mut self) {
         self.entries.clear();
-        match fs::read_dir(&self.current_dir) {
-            Ok(entries) => {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    let Ok(meta) = entry.metadata() else { continue };
-                    if meta.is_dir() {
-                        let name = path
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .to_string();
-                        let sort_key = name.to_lowercase();
-                        self.entries.push(FileEntry {
-                            path,
-                            name,
-                            kind: EntryKind::Dir,
-                            size: 0,
-                            sort_key,
-                            info: None,
-                        });
-                    } else if path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("swf"))
-                    {
-                        let name = path
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .to_string();
-                        let sort_key = name.to_lowercase();
-                        self.entries.push(FileEntry {
-                            path,
-                            name,
-                            kind: EntryKind::Swf,
-                            size: meta.len(),
-                            sort_key,
-                            info: None,
-                        });
-                    }
+        // (directory to scan, name prefix for aggregated entries)
+        let mut scan_dirs: Vec<(PathBuf, Option<String>)> =
+            vec![(self.current_dir.clone(), None)];
+        if self.current_dir == Path::new(SWF_DIR) {
+            for extra in EXTRA_SWF_DIRS {
+                let dir = PathBuf::from(extra);
+                if dir != self.current_dir && dir.is_dir() {
+                    let prefix = if *extra == "/" {
+                        String::new()
+                    } else {
+                        format!("{}/", extra.trim_start_matches('/'))
+                    };
+                    scan_dirs.push((dir, Some(prefix)));
                 }
             }
-            Err(error) => {
-                self.fatal = Some(format!(
-                    "Cannot read {}: {error}",
-                    self.current_dir.display()
-                ));
-                rlog!("{}", self.fatal.as_ref().unwrap());
+        }
+        for (scan_dir, prefix) in &scan_dirs {
+            let is_primary = prefix.is_none();
+            match fs::read_dir(scan_dir) {
+                Ok(entries) => {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if self.entries.iter().any(|e| e.path == path) {
+                            continue;
+                        }
+                        let Ok(meta) = entry.metadata() else { continue };
+                        let file_name = path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_string();
+                        if meta.is_dir() {
+                            // Aggregated locations contribute their SWF
+                            // files directly; only the primary directory
+                            // is browsable as folders.
+                            if !is_primary {
+                                continue;
+                            }
+                            let sort_key = file_name.to_lowercase();
+                            self.entries.push(FileEntry {
+                                path,
+                                name: file_name,
+                                kind: EntryKind::Dir,
+                                size: 0,
+                                sort_key,
+                                info: None,
+                            });
+                        } else if path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("swf"))
+                        {
+                            let name = match prefix {
+                                Some(prefix) => format!("{prefix}{file_name}"),
+                                None => file_name,
+                            };
+                            let sort_key = name.to_lowercase();
+                            self.entries.push(FileEntry {
+                                path,
+                                name,
+                                kind: EntryKind::Swf,
+                                size: meta.len(),
+                                sort_key,
+                                info: None,
+                            });
+                        }
+                    }
+                }
+                Err(error) => {
+                    if is_primary {
+                        self.fatal = Some(format!(
+                            "Cannot read {}: {error}",
+                            self.current_dir.display()
+                        ));
+                        rlog!("{}", self.fatal.as_ref().unwrap());
+                    }
+                }
             }
         }
         self.entries.sort_by(|a, b| match (a.kind, b.kind) {
@@ -517,6 +565,11 @@ impl<'a> App<'a> {
             _ => a.sort_key.cmp(&b.sort_key),
         });
         self.cursor = self.cursor.min(self.entries.len().saturating_sub(1));
+        rlog!(
+            "launcher: {} entries in {} (incl. extra SWF dirs)",
+            self.entries.len(),
+            self.current_dir.display()
+        );
     }
 
     fn page_count(&self) -> usize {
@@ -549,13 +602,16 @@ impl<'a> App<'a> {
         if self.current_dir == root {
             return;
         }
-        if let Some(parent) = self.current_dir.parent() {
-            if parent.starts_with(root) {
-                self.current_dir = parent.to_path_buf();
-                self.cursor = 0;
-                self.refresh_entries();
-            }
-        }
+        // Inside the launcher root, go to the parent folder; from any
+        // aggregated location outside it, B returns to the launcher root
+        // instead of getting stuck.
+        let next = match self.current_dir.parent() {
+            Some(parent) if parent.starts_with(root) => parent.to_path_buf(),
+            _ => root.to_path_buf(),
+        };
+        self.current_dir = next;
+        self.cursor = 0;
+        self.refresh_entries();
     }
 
     fn draw_launcher(&mut self) {
@@ -928,6 +984,14 @@ impl<'a> App<'a> {
             .with_viewport_dimensions(VIEW_W as u32, VIEW_H as u32, 1.0)
             .with_gamepad_button_mapping(gamepad_mapping())
             .with_tick_mode(TickMode::ConstantRate)
+            // The whole SWF is already read from SD into memory, so there
+            // is nothing to stream. Streaming preload spends a per-frame
+            // budget parsing tags inside run_frame(); on a slow host that
+            // inflates run_frame() timings, the core's max-frames-per-tick
+            // heuristic drops to 1, and the timeline advances at host
+            // loop rate instead of movie rate (intro clips loop in place
+            // while the main timeline crawls). Blocking preloads once.
+            .with_load_behavior(LoadBehavior::Blocking)
             .with_autoplay(true);
         match crate::audio::NdspAudioBackend::new() {
             Ok(audio) => {
@@ -994,7 +1058,7 @@ impl<'a> App<'a> {
                     8.0,
                     84.0,
                     12.0,
-                    "Touch: enter cursor mode / aim",
+                    "Touch: aim + press, release = click",
                     (190, 190, 190),
                 );
                 crate::ui_text::draw_text(
@@ -1002,7 +1066,7 @@ impl<'a> App<'a> {
                     8.0,
                     102.0,
                     13.0,
-                    "A or R: click / hold to drag",
+                    "A or R: click / hold to drag (stick aim)",
                     (235, 220, 120),
                 );
                 crate::ui_text::draw_text(
@@ -1070,7 +1134,44 @@ impl<'a> App<'a> {
         player.handle_event(PlayerEvent::FocusGained);
         rlog!("input: held-at-launch keys seeded without synthetic press events");
         let mut logged_first_tick = false;
+        let mut renders_skipped_in_a_row = 0u32;
+        // Absolute movie schedule: simulated time is tracked against the
+        // wall clock from loop start, not derived from the previous
+        // loop's duration. Deriving dt from the previous loop (and then
+        // capping/budgeting it) permanently discards owed frames on a
+        // slow host: every loop falls further behind, nested clips loop
+        // visibly, and the main timeline never reaches the next scene.
+        let mut sim_clock_ms = 0.0f64;
+        let mut frames_since_render = 0u32;
+        let mut loop_count = 0u64;
+        // Render-bound escalation. Evidence (고향만두, Azahar App 4 FPS,
+        // first render frame 8 -> 9 -> 10 across fixes, nested clip moving
+        // while the main timeline crawls): the steady state is exactly
+        // one movie frame per host loop. The guest clock under-reports
+        // real loop duration when the loop blocks in HLE services
+        // (C3D_FrameBegin sync, vblank wait, SD log opens, audio), so
+        // owed_ms stays at one frame no matter how long the loop really
+        // took, and every schedule-based fix only moved the first frame.
+        // A fast host is distinguishable: it produces chunks==0 loops
+        // between single-frame loops. If single-frame render loops repeat
+        // with no idle loop between them, the host loop period is at
+        // least one movie frame and the clock cannot be trusted to say
+        // by how much, so escalate frames per loop until the timeline
+        // actually progresses. Reaching later scenes beats exact speed
+        // on a host that cannot render at movie rate anyway.
+        let mut single_frame_render_loops = 0u32;
+        let mut prev_loop_work_ms = 0.0f64;
+        let max_min_chunks = ((250.0 / frame_ms).ceil() as u32).clamp(1, 12);
         let mut logged_first_render = false;
+        // tick(0) service throttle. The 2026-12-27 log shows ~150
+        // host loops/s with tick=5.6ms on every owed==0 loop: the
+        // main thread burned most of the guest CPU calling
+        // update_timers+tick(0) (sockets/workers/stream/audio-skew)
+        // between movie frames, starving the csnd mixer thread --
+        // timeline advanced but BGM never sounded. Service at most
+        // every 16ms on idle loops; frame loops always service.
+        let mut last_service = started;
+        let mut timer_debt_ms = 0.0f64;
 
         loop {
             if !self.apt.main_loop() {
@@ -1081,13 +1182,13 @@ impl<'a> App<'a> {
             let frame_start = Instant::now();
             let elapsed_ms = frame_start.duration_since(last_frame).as_secs_f64() * 1000.0;
             last_frame = frame_start;
-            // The primed first dt may exceed MAX_TICK_MS for very low fps
-            // movies; that is intentional so frame 1 runs before render 1.
-            let dt_ms = if metrics.ticks == 0 {
-                elapsed_ms.max(frame_ms)
-            } else {
-                elapsed_ms.min(MAX_TICK_MS)
-            };
+            // Movie time that should have elapsed by now. The +frame_ms
+            // primes frame 1 to run before the first render even for
+            // low-fps movies (12fps = 83ms frame).
+            let target_sim_ms =
+                frame_start.duration_since(started).as_secs_f64() * 1000.0 + frame_ms;
+            let owed_ms = target_sim_ms - sim_clock_ms;
+            let dt_ms = owed_ms.max(0.0);
 
             self.hid.scan_input();
             let held = self.hid.keys_held();
@@ -1105,14 +1206,21 @@ impl<'a> App<'a> {
             menu_was_held = menu_held;
             let (sx, sy) = self.hid.circlepad_position();
             let click_held = pointer_click(held);
+            // Latch press edges from keys_down(): a short tap/click that
+            // starts and ends between two host-loop samples is absent
+            // from keys_held(), so held-only sampling dropped it and
+            // Flash on(release) buttons never fired. A latched edge is
+            // presented as held for this sample; the next sample sees
+            // it released and emits the matching Up.
+            let touch_edge = down.contains(KeyPad::TOUCH);
+            let click_edge = pointer_click(down);
             let sample = Sample {
-                touch: held
-                    .contains(KeyPad::TOUCH)
+                touch: (held.contains(KeyPad::TOUCH) || touch_edge)
                     .then(|| self.hid.touch_position()),
                 stick: (f64::from(sx) / 156.0, -f64::from(sy) / 156.0),
-                click: click_held,
-                click_down: click_held && !input.last_click,
-                click_up: !click_held && input.last_click,
+                click: click_held || click_edge,
+                click_down: click_edge || (click_held && !input.last_click),
+                click_up: !click_held && !click_edge && input.last_click,
                 movement: down.contains(KeyPad::SELECT),
             };
             #[cfg(feature = "pointer-test")]
@@ -1136,7 +1244,7 @@ impl<'a> App<'a> {
                 }
             };
             let update = input.pointer.update(sample, elapsed_ms / 1000.0);
-            input.last_click = click_held;
+            input.last_click = sample.click;
             if update.mode_changed {
                 release_gamepad(&mut player, &mut input);
                 input.blocked_keys |= held;
@@ -1161,14 +1269,134 @@ impl<'a> App<'a> {
                 rlog!("loop: first tick begin frame={:?} dt_ms={:.2}", player.current_frame(), dt_ms);
             }
             let tick_start = Instant::now();
-            player.tick(FloatDuration::from_millis(dt_ms));
-            metrics.tick_ms += tick_start.elapsed().as_secs_f64() * 1000.0;
+            timer_debt_ms += elapsed_ms;
+            // Execute every owed movie frame with run_frame() directly.
+            // tick() must NOT be called once per owed frame: it is a
+            // once-per-host-frame entry point, and besides the
+            // max-frames heuristic + accumulator reset, every tick()
+            // call applies the stream-audio skew correction to the
+            // accumulator (frame_accumulator += audio_skew). That
+            // correction is absolute, not per-dt: when the audio
+            // stream lags the timeline by, say, 0.5s, each chunk tick
+            // subtracts another 0.5s, so chunk ticks cancel each
+            // other and run_frame() stops being reached at all --
+            // nested clips loop in place and the main timeline never
+            // reaches the next scene, no matter how many chunks run.
+            // run_frame() has no accumulator, heuristic, or skew: one
+            // call is exactly one movie frame. Timers get the owed
+            // time once, and a single tick(0) services audio/sockets
+            // and applies skew at most once per loop.
+            // A frame due within a quarter frame runs now. round()
+            // required half a frame of debt: with a 66ms host loop and
+            // an 83ms movie frame, owed alternated 1,1,0 and the 0
+            // loops fell into tick(elapsed), whose accumulator/audio
+            // skew stepping is a second, uncontrolled frame source.
+            // Quarter-frame tolerance makes stepping deterministic:
+            // exactly the owed frames run, via run_frame() only.
+            let owed_chunks = if player.is_playing() {
+                (((owed_ms / frame_ms) + 0.75).floor() as i64)
+                    .clamp(0, i64::from(MAX_CATCHUP_FRAMES)) as u32
+            } else {
+                0
+            };
+            // Escalated minimum, only for a host whose loop blocks
+            // outside measured tick+render work (HLE services, SD log,
+            // audio): gap_ms is last loop's elapsed time minus its
+            // tick+render time. The 고향만두 Azahar log showed elapsed
+            // 50-67ms with tick+render ~27ms, i.e. a ~40ms gap pacing
+            // the loop. A host that merely loops at movie rate has a
+            // small gap and must never escalate (that would fast-forward
+            // gameplay), and any idle (owed 0) loop resets the counter
+            // below, so an honest 50/66ms host -- whose owed pattern
+            // includes idle loops -- never escalates either. Thresholds
+            // are high (12+ consecutive single-frame loops) for the
+            // same reason: brief catch-up bursts are not evidence.
+            let gap_ms = (elapsed_ms - prev_loop_work_ms).max(0.0);
+            let min_chunks = if gap_ms < 20.0 {
+                1
+            } else if single_frame_render_loops >= 36 {
+                max_min_chunks
+            } else if single_frame_render_loops >= 28 {
+                4.min(max_min_chunks)
+            } else if single_frame_render_loops >= 20 {
+                3.min(max_min_chunks)
+            } else if single_frame_render_loops >= 12 {
+                2.min(max_min_chunks)
+            } else {
+                1
+            };
+            let chunks = if player.is_playing() && owed_chunks >= 1 {
+                owed_chunks.max(min_chunks)
+            } else {
+                owed_chunks
+            };
+            let mut ticked_ms = 0.0;
+            if chunks == 0 {
+                // Ahead of schedule (or suspended): still service
+                // timers/audio/input with the real elapsed time, but do
+                // not advance the movie schedule. While suspended, drop
+                // the debt so resuming does not burst.
+                // tick(0), not tick(elapsed): tick() would run frames
+                // through its own accumulator/skew path, double-stepping
+                // against the schedule above. Timers still get real time.
+                if last_service.elapsed() >= Duration::from_millis(16) {
+                    // Timers advance by real elapsed time once, capped
+                    // at one movie frame so a hitch does not jump them.
+                    player.update_timers(FloatDuration::from_millis(
+                        timer_debt_ms.min(frame_ms),
+                    ));
+                    player.tick(FloatDuration::from_millis(0.0));
+                    timer_debt_ms = 0.0;
+                    last_service = Instant::now();
+                }
+                if !player.is_playing() {
+                    sim_clock_ms = target_sim_ms;
+                }
+            } else {
+                for _ in 0..chunks {
+                    if ticked_ms > 0.0 && !player.is_playing() {
+                        break;
+                    }
+                    player.run_frame();
+                    ticked_ms += frame_ms;
+                    frames_since_render += 1;
+                }
+                // Timers get real elapsed time, not ticked_ms plus the
+                // idle-loop elapsed time (that double-counted and ran
+                // timers at ~2x). Cap at the movie time just executed
+                // plus one frame, so catch-up bursts do not jump them.
+                player.update_timers(FloatDuration::from_millis(
+                    timer_debt_ms.min(ticked_ms + frame_ms),
+                ));
+                player.tick(FloatDuration::from_millis(0.0));
+                timer_debt_ms = 0.0;
+                last_service = Instant::now();
+                // Only the clock-owed portion advances the schedule.
+                // Escalated frames correct a clock that under-reported
+                // real loop time; counting them would put sim ahead of
+                // target, force an idle loop next iteration, reset the
+                // escalation, and average back to one frame per loop --
+                // the exact 8 -> 9 -> 10 pattern this fixes.
+                sim_clock_ms += frame_ms * f64::from(owed_chunks.min(chunks));
+                // Debt beyond the catch-up cap (long suspend/hitch):
+                // resync instead of spiralling for minutes. Debt inside
+                // the cap is never dropped.
+                if target_sim_ms - sim_clock_ms > frame_ms * f64::from(MAX_CATCHUP_FRAMES) {
+                    // Drop the excess outright. Keeping a full cap of
+                    // debt made the next loop burst again (12 then 5
+                    // frames), skipping intro and desyncing audio.
+                    sim_clock_ms = target_sim_ms - frame_ms;
+                }
+            }
+            let behind_ms = target_sim_ms - sim_clock_ms;
+            let tick_elapsed_ms = tick_start.elapsed().as_secs_f64() * 1000.0;
+            metrics.tick_ms += tick_elapsed_ms;
             metrics.ticks += 1;
             if !logged_first_tick {
                 rlog!("loop: first tick end frame={:?}", player.current_frame());
                 logged_first_tick = true;
             }
-            metrics.simulated_ms += dt_ms;
+            metrics.simulated_ms += ticked_ms;
             if let Some(f) = player.current_frame() {
                 metrics.frame_min = Some(metrics.frame_min.map_or(f, |m| m.min(f)));
                 metrics.frame_max = Some(metrics.frame_max.map_or(f, |m| m.max(f)));
@@ -1178,7 +1406,35 @@ impl<'a> App<'a> {
                 rlog!("click-watch: tick end frame={:?}", player.current_frame());
             }
             let render_start = Instant::now();
-            if player.needs_render() || pointer_dirty {
+            // Skip rendering while still behind the schedule. The old
+            // wall-clock throttle (render if 200ms since last render)
+            // never throttled a slow host: if one loop takes 250ms, a
+            // render is always "due", so tessellation ran every loop
+            // and starved tick(). Now render only once caught up
+            // (behind_ms within one frame), for pointer feedback, or
+            // after 48 unrendered movie frames as a visual safety net.
+            // Tick-only loops are short, so the schedule is recovered
+            // and the next render draws the latest frame.
+            let behind = behind_ms > frame_ms;
+            // While escalated, render only every other loop: full
+            // tessellation/collect every loop is what makes the loop
+            // render-bound in the first place.
+            let escalated = min_chunks > 1 && owed_chunks == 1;
+            // Catching up (chunks > 1) must not render: behind_ms is
+            // measured after sim_clock advanced, so a catch-up loop
+            // looked "caught up" and tessellated every loop, and the
+            // render cost recreated the debt it just repaid. Skip
+            // until a single-frame loop, pointer feedback, or 24
+            // unrendered movie frames (visual safety net).
+            let skip_render = logged_first_render
+                && frames_since_render < 24
+                && !pointer_dirty
+                && (behind || owed_chunks > 1 || (escalated && loop_count % 2 == 1));
+            let mut rendered_this_loop = false;
+            if (player.needs_render() || pointer_dirty) && !skip_render {
+                rendered_this_loop = true;
+                renders_skipped_in_a_row = 0;
+                frames_since_render = 0;
                 if watch {
                     rlog!("click-watch: render begin");
                 }
@@ -1194,9 +1450,28 @@ impl<'a> App<'a> {
                 if watch {
                     rlog!("click-watch: render end");
                 }
+            } else if player.needs_render() {
+                renders_skipped_in_a_row += 1;
+                metrics.renders_skipped += 1;
             }
             input.click_watch = input.click_watch.saturating_sub(1);
-            metrics.render_ms += render_start.elapsed().as_secs_f64() * 1000.0;
+            let render_elapsed_ms = render_start.elapsed().as_secs_f64() * 1000.0;
+            metrics.render_ms += render_elapsed_ms;
+            prev_loop_work_ms = tick_elapsed_ms + render_elapsed_ms;
+            // Escalation bookkeeping: count consecutive loops that owed
+            // exactly one frame and rendered (or would have rendered --
+            // escalated skip loops still count, otherwise skipping render
+            // would reset the very escalation that caused the skip).
+            // An idle loop (owed 0) proves the host keeps up: reset.
+            // Owed >= 2 proves the clock is reporting real debt: reset,
+            // the schedule alone is sufficient then.
+            if owed_chunks == 1 && (rendered_this_loop || escalated) {
+                single_frame_render_loops = single_frame_render_loops.saturating_add(1);
+            } else if owed_chunks == 0 {
+                single_frame_render_loops = 0;
+            } else if owed_chunks > 1 {
+                single_frame_render_loops = 0;
+            }
 
             #[cfg(feature = "pointer-test")]
             for (index, second) in [17.0, 20.0, 25.0].into_iter().enumerate() {
@@ -1225,18 +1500,51 @@ impl<'a> App<'a> {
             }
 
             let wait_start = Instant::now();
-            self.gfx.wait_for_vblank();
+            // No vblank wait in the game loop. GPU submission already
+            // syncs in C3D_FrameBegin(C3D_FRAME_SYNCDRAW); waiting for
+            // vblank as well double-paces every loop to the emulated
+            // refresh and blocks in an HLE service while the guest
+            // clock stands still -- one of the ways a 250ms real loop
+            // reports as one movie frame owed. Pace only a truly idle
+            // loop (nothing owed, nothing rendered) with a short sleep
+            // so a fast host does not spin.
+            if owed_chunks == 0 {
+                // Sleep until the next frame is due (capped at 8ms so
+                // input sampling stays responsive). Sleeping 1ms left
+                // the loop spinning at ~150/s, starving the audio
+                // mixer thread on the same guest core.
+                let until_due_ms = sim_clock_ms + frame_ms * 0.25 - target_sim_ms;
+                let sleep_ms = until_due_ms.clamp(1.0, 8.0);
+                std::thread::sleep(Duration::from_secs_f64(sleep_ms / 1000.0));
+            }
             metrics.wait_ms += wait_start.elapsed().as_secs_f64() * 1000.0;
             metrics.real_ms += frame_start.elapsed().as_secs_f64() * 1000.0;
+            loop_count += 1;
+            if loop_count <= 30 || loop_count % 30 == 0 {
+                rlog!(
+                    "loop: #{} frame={:?} elapsed={:.1}ms owed={} chunks={} min={} single={} tick={:.1}ms render={:.1}ms behind={:.1}ms skipped={}",
+                    loop_count,
+                    player.current_frame(),
+                    elapsed_ms,
+                    owed_chunks,
+                    chunks,
+                    min_chunks,
+                    single_frame_render_loops,
+                    tick_elapsed_ms,
+                    render_elapsed_ms,
+                    behind_ms,
+                    renders_skipped_in_a_row,
+                );
+            }
 
             let now = Instant::now();
-            if now.duration_since(window_start) >= Duration::from_secs(5) {
+            if now.duration_since(window_start) >= Duration::from_secs(1) {
                 let seconds = now.duration_since(window_start).as_secs_f64().max(0.001);
                 let displays = presents.swap(0, std::sync::atomic::Ordering::Relaxed);
                 let frame_ms_target = 1000.0 / player.frame_rate().max(0.001);
                 let target_fps: f64 = (1000.0 / frame_ms_target).clamp(0.1, 120.0);
                 rlog!(
-                    "{:.1}s window: target {:.1}fps/{:.1}ms | {:.1} tick/s {:.1} render/s {:.1} display/s | tick {:.1}ms render {:.1}ms wait {:.1}ms | sim/real {:.2} | frames {:?}..{:?} | elapsed {:.1}s | mem {}",
+                    "{:.1}s window: target {:.1}fps/{:.1}ms | {:.1} tick/s {:.1} render/s {:.1} display/s | tick {:.1}ms render {:.1}ms wait {:.1}ms | sim/real {:.2} | frames {:?}..{:?} | skipped {} | elapsed {:.1}s | mem {}",
                     seconds,
                     target_fps,
                     frame_ms_target,
@@ -1249,9 +1557,11 @@ impl<'a> App<'a> {
                     metrics.simulated_ms / metrics.real_ms.max(1.0),
                     metrics.frame_min,
                     metrics.frame_max,
+                    metrics.renders_skipped,
                     now.duration_since(started).as_secs_f64(),
                     memory_status(),
                 );
+                flush_log();
                 window_start = now;
                 metrics = FrameMetrics::default();
             }
@@ -1432,6 +1742,7 @@ struct FrameMetrics {
     frame_max: Option<u16>,
     ticks: u32,
     renders: u32,
+    renders_skipped: u32,
     simulated_ms: f64,
     tick_ms: f64,
     render_ms: f64,
@@ -1526,6 +1837,7 @@ fn send_pointer_event(player: &mut ruffle_core::Player, event: PointerEvent) {
     player.handle_event(event);
     if click {
         rlog!("pointer: event end frame={:?}", player.current_frame());
+        flush_log();
     }
     #[cfg(feature = "pointer-test")]
     rlog!("pointer-test: event end");
@@ -1574,13 +1886,41 @@ fn install_panic_hook() {
         );
     }));
 }
+static LOG_HANDLE: std::sync::OnceLock<Mutex<Option<std::io::BufWriter<fs::File>>>> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn flush_log() {
+    use std::io::Write;
+    if let Some(cell) = LOG_HANDLE.get() {
+        if let Ok(mut guard) = cell.lock() {
+            if let Some(f) = guard.as_mut() {
+                let _ = f.flush();
+            }
+        }
+    }
+}
+
 pub(crate) fn log_to_file(line: &str) {
     use std::io::Write;
-    if let Ok(mut f) = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(LOG_FILE)
-    {
-        let _ = writeln!(f, "{line}");
+    // Keep the handle open. Opening/appending/closing the SD file for
+    // every line cost ~40ms per host loop in Azahar (elapsed 66ms vs
+    // tick+render 27ms in the 고향만두 log), pacing the game loop by
+    // filesystem HLE instead of by the movie schedule.
+    let cell = LOG_HANDLE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = cell.lock() {
+        if guard.is_none() {
+            *guard = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(LOG_FILE)
+                .ok()
+                .map(std::io::BufWriter::new);
+        }
+        if let Some(f) = guard.as_mut() {
+            // No flush per line: flushing to SD every heartbeat paced
+            // the game loop by filesystem HLE. flush_log() runs on
+            // the 1s window log, pointer clicks, and fatal paths.
+            let _ = writeln!(f, "{line}");
+        }
     }
 }
