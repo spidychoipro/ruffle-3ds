@@ -261,23 +261,35 @@ pub struct FramebufferRenderer {
 
 impl FramebufferRenderer {
     pub fn new(dimensions: ViewportDimensions, cursor: Cursor, presents: Arc<AtomicU32>) -> Self {
-        let gpu =
-            !std::path::Path::new("/3ds/ruffle/software").exists() && unsafe { ruffle_gpu_init() };
-        if gpu {
-            // Citro3D FrameEnd transfer/swap assumes double buffering ON (the
-            // gfxInitDefault default). enter_game_mode configured the top
-            // screen for software rendering (double buffering OFF), which
-            // mismatches the GPU path on real hardware (#24). Software
-            // fallback frames still work: they draw into the back buffer
-            // returned by gfxGetFramebuffer and swap.
+        // Real hardware (#24): the Citro3D path presents a black top screen
+        // while audio/timeline run, whereas the software path is the known
+        // working presentation path (the old `software` file workaround).
+        // Default to software so games are visible out of the box; GPU is
+        // opt-in via an empty `gpu` file for continued #24 testing, and a
+        // `software` file still forces software even if `gpu` exists.
+        let gpu_opt_in = std::path::Path::new("/3ds/ruffle/gpu").exists()
+            && !std::path::Path::new("/3ds/ruffle/software").exists();
+        let gpu = if gpu_opt_in {
+            // Configure the display BEFORE C3D_Init/RenderTargetSetOutput.
+            // Toggling double buffering after Citro3D captured its output
+            // can leave transfers going to a buffer that is not displayed
+            // (black screen on hardware, invisible in Azahar).
             unsafe {
+                ctru_sys::gfxSetScreenFormat(ctru_sys::GFX_TOP, ctru_sys::GSP_BGR8_OES);
                 ctru_sys::gfxSetDoubleBuffering(ctru_sys::GFX_TOP, true);
-                ctru_sys::gfxScreenSwapBuffers(ctru_sys::GFX_TOP, false);
             }
+            unsafe { ruffle_gpu_init() }
+        } else {
+            false
+        };
+        if !gpu {
+            // Software presentation: single-buffer BGR8 top screen.
+            let _ = configure_top_for_software();
         }
         crate::rlog!(
-            "renderer: Citro3D vector acceleration {}",
-            if gpu { "ready" } else { "disabled/unavailable" }
+            "renderer: presentation={} (gpu_opt_in={})",
+            if gpu { "citro3d-gpu" } else { "software" },
+            gpu_opt_in
         );
         Self {
             dimensions,
