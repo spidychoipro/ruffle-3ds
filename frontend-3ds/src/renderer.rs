@@ -26,6 +26,7 @@ use ruffle_render::bitmap::{
 };
 use ruffle_render::commands::CommandList;
 use ruffle_render::error::Error;
+use ruffle_render::filters::Filter;
 use ruffle_render::pixel_bender::{PixelBenderShader, PixelBenderShaderHandle};
 use ruffle_render::pixel_bender_support::PixelBenderShaderArgument;
 use ruffle_render::quality::StageQuality;
@@ -69,6 +70,19 @@ struct FbBitmapHandle {
 }
 
 impl BitmapHandleImpl for FbBitmapHandle {}
+
+/// CPU-side result of `render_offscreen`/`apply_filter`. The pixels are
+/// already final when this is returned (there is no GPU queue to wait on),
+/// so `resolve_sync_handle` just hands them to the caller. `pixels` is the
+/// premultiplied RGBA contents of the dirty region, `width_bytes` its row
+/// stride, matching what core's `copy_pixels_to_bitmapdata` expects.
+#[derive(Debug)]
+struct FbSyncHandle {
+    pixels: Vec<u8>,
+    width_bytes: u32,
+}
+
+impl SyncHandle for FbSyncHandle {}
 
 #[derive(Clone, Debug)]
 struct FbShape {
@@ -334,6 +348,144 @@ impl FramebufferRenderer {
             }
             self.bitmaps.insert(handle._id, bitmap);
         }
+    }
+
+    /// Render `commands` into the bitmap behind `handle` on the CPU.
+    ///
+    /// The software rasterizer is hard-wired to the 400x240 top screen
+    /// (rotated framebuffer layout, screen-sized mask buffer), so the
+    /// bitmap is rendered in 400x240 tiles: each tile is staged in a fake
+    /// RGBA8 framebuffer with the same rotated layout, the commands run
+    /// with a parent transform translating them into tile space, and the
+    /// tile is copied back. Bitmaps larger than the screen (BitmapData
+    /// targets up to the 1024 cap in `create_empty_texture`) therefore
+    /// work without a second rasterizer. Mask state is tile-local and
+    /// reset per tile; a mask spanning a tile boundary is clipped per
+    /// tile, which is exact for stencil masks because each destination
+    /// pixel is extracted from exactly one tile.
+    ///
+    /// With `clear`, the bitmap is first filled with that color
+    /// (premultiplied); without it, commands blend over the existing
+    /// contents, as `BitmapData.draw` requires. Returns false if the
+    /// handle is unknown or the tile buffer cannot be allocated, leaving
+    /// the bitmap untouched.
+    fn render_commands_to_bitmap(
+        &mut self,
+        handle: &BitmapHandle,
+        commands: &CommandList,
+        clear: Option<Color>,
+    ) -> bool {
+        let Some(bitmap) = self.bitmap_from_handle(handle) else {
+            return false;
+        };
+        let (width, height) = (bitmap.width, bitmap.height);
+        if width == 0 || height == 0 {
+            return false;
+        }
+        let mut dest = (*bitmap.rgba).clone();
+        if dest.len() != width as usize * height as usize * 4 {
+            return false;
+        }
+        if let Some(clear) = clear {
+            let a = u32::from(clear.a);
+            let pixel = [
+                (u32::from(clear.r) * a / 255) as u8,
+                (u32::from(clear.g) * a / 255) as u8,
+                (u32::from(clear.b) * a / 255) as u8,
+                clear.a,
+            ];
+            for chunk in dest.chunks_exact_mut(4) {
+                chunk.copy_from_slice(&pixel);
+            }
+        }
+        let mut tile = Vec::new();
+        if tile.try_reserve_exact(TOP_W * TOP_H * 4).is_err() {
+            return false;
+        }
+        tile.resize(TOP_W * TOP_H * 4, 0);
+        for tile_y in (0..height).step_by(TOP_H) {
+            for tile_x in (0..width).step_by(TOP_W) {
+                let tile_w = (width - tile_x).min(TOP_W as u32) as usize;
+                let tile_h = (height - tile_y).min(TOP_H as u32) as usize;
+                for y in 0..tile_h {
+                    for x in 0..tile_w {
+                        let src = ((tile_y as usize + y) * width as usize
+                            + tile_x as usize
+                            + x)
+                            * 4;
+                        let dst = x * (TOP_H * 4) + (TOP_H - 1 - y) * 4;
+                        tile[dst..dst + 4].copy_from_slice(&dest[src..src + 4]);
+                    }
+                }
+                mask_reset();
+                let fb = TopFb {
+                    ptr: tile.as_mut_ptr(),
+                    width: TOP_H,
+                    height: TOP_W,
+                    stride_bytes: TOP_H * 4,
+                    bpp: 4,
+                    format: ctru_sys::GSP_RGBA8_OES,
+                };
+                let parent = Transform {
+                    matrix: ruffle_render::matrix::Matrix {
+                        tx: swf::Twips::from_pixels_i32(-(tile_x as i32)),
+                        ty: swf::Twips::from_pixels_i32(-(tile_y as i32)),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                self.execute_commands(fb, &mut tile, commands, &parent);
+                mask_reset();
+                for y in 0..tile_h {
+                    for x in 0..tile_w {
+                        let src = x * (TOP_H * 4) + (TOP_H - 1 - y) * 4;
+                        let dst = ((tile_y as usize + y) * width as usize
+                            + tile_x as usize
+                            + x)
+                            * 4;
+                        dest[dst..dst + 4].copy_from_slice(&tile[src..src + 4]);
+                    }
+                }
+            }
+        }
+        self.update_bitmap_handle(
+            handle,
+            FbBitmap {
+                width,
+                height,
+                rgba: Arc::new(dest),
+            },
+        );
+        true
+    }
+}
+
+/// Apply one display-object/BitmapData filter to a whole premultiplied
+/// RGBA buffer. Only Blur and ColorMatrix are implemented on the 3DS
+/// (see `offscreen` module docs for the policy); anything else returns
+/// None so the caller can count/log it and keep the unfiltered image,
+/// which is what the player showed before offscreen support existed.
+fn apply_filter_rgba(
+    pixels: Vec<u8>,
+    width: u32,
+    height: u32,
+    filter: &Filter,
+) -> Option<Vec<u8>> {
+    match filter {
+        Filter::BlurFilter(blur) => crate::offscreen::blur_rgba(
+            &pixels,
+            width,
+            height,
+            blur.blur_x.to_f32(),
+            blur.blur_y.to_f32(),
+            blur.num_passes(),
+        ),
+        Filter::ColorMatrixFilter(matrix) => {
+            let mut pixels = pixels;
+            crate::offscreen::apply_color_matrix(&mut pixels, &matrix.matrix);
+            Some(pixels)
+        }
+        _ => None,
     }
 }
 
@@ -751,23 +903,147 @@ impl RenderBackend for FramebufferRenderer {
 
     fn render_offscreen(
         &mut self,
-        _handle: BitmapHandle,
-        _commands: CommandList,
+        handle: BitmapHandle,
+        commands: CommandList,
         _quality: StageQuality,
-        _bounds: PixelRegion,
+        bounds: PixelRegion,
     ) -> Option<Box<dyn SyncHandle>> {
-        self.frame_stats
-            .bump_unsupported_command("render_offscreen");
-        None
+        // BitmapData.draw: blend over the existing bitmap contents.
+        if !self.render_commands_to_bitmap(&handle, &commands, None) {
+            self.frame_stats
+                .bump_unsupported_command("render_offscreen");
+            return None;
+        }
+        let bitmap = self.bitmap_from_handle(&handle)?;
+        let mut bounds = bounds;
+        bounds.clamp(bitmap.width, bitmap.height);
+        if bounds.is_empty() {
+            return Some(Box::new(FbSyncHandle {
+                pixels: Vec::new(),
+                width_bytes: 0,
+            }));
+        }
+        let pixels = crate::offscreen::extract_rgba(
+            &bitmap.rgba,
+            bitmap.width,
+            bitmap.height,
+            bounds.x_min,
+            bounds.y_min,
+            bounds.width(),
+            bounds.height(),
+        )?;
+        Some(Box::new(FbSyncHandle {
+            pixels,
+            width_bytes: bounds.width() * 4,
+        }))
+    }
+
+    fn is_offscreen_supported(&self) -> bool {
+        // Cache-as-bitmap (filters, blend modes, opaque background,
+        // cacheAsBitmap) renders through `submit_frame` cache entries on
+        // the CPU, even when the main frame goes through Citro3D: the
+        // resulting bitmap is uploaded as a texture like any other, and
+        // `update_bitmap_handle` invalidates the cached GPU texture.
+        true
+    }
+
+    fn is_filter_supported(&self, filter: &Filter) -> bool {
+        matches!(
+            filter,
+            Filter::BlurFilter(_) | Filter::ColorMatrixFilter(_)
+        )
+    }
+
+    fn apply_filter(
+        &mut self,
+        source: BitmapHandle,
+        source_point: (u32, u32),
+        source_size: (u32, u32),
+        destination: BitmapHandle,
+        dest_point: (i32, i32),
+        filter: Filter,
+    ) -> Option<Box<dyn SyncHandle>> {
+        // BitmapData.applyFilter. Source is cloned out first, so
+        // source == destination is safe.
+        let src = self.bitmap_from_handle(&source)?;
+        let dst = self.bitmap_from_handle(&destination)?;
+        let sx = source_point.0.min(src.width);
+        let sy = source_point.1.min(src.height);
+        let sw = source_size.0.min(src.width - sx);
+        let sh = source_size.1.min(src.height - sy);
+        if sw == 0 || sh == 0 {
+            return None;
+        }
+        let region =
+            crate::offscreen::extract_rgba(&src.rgba, src.width, src.height, sx, sy, sw, sh)?;
+        let filtered = apply_filter_rgba(region, sw, sh, &filter)?;
+        let mut dest_pixels = (*dst.rgba).clone();
+        crate::offscreen::blit_rgba(
+            &mut dest_pixels,
+            dst.width,
+            dst.height,
+            &filtered,
+            sw,
+            sh,
+            dest_point.0,
+            dest_point.1,
+        );
+        // Core marks the whole destination dirty, so the sync handle
+        // carries the whole bitmap.
+        let sync_pixels = dest_pixels.clone();
+        self.update_bitmap_handle(
+            &destination,
+            FbBitmap {
+                width: dst.width,
+                height: dst.height,
+                rgba: Arc::new(dest_pixels),
+            },
+        );
+        Some(Box::new(FbSyncHandle {
+            pixels: sync_pixels,
+            width_bytes: dst.width * 4,
+        }))
     }
 
     fn submit_frame(
         &mut self,
         clear: Color,
         commands: CommandList,
-        _cache_entries: Vec<BitmapCacheEntry>,
+        cache_entries: Vec<BitmapCacheEntry>,
     ) {
         self.frame_stats = CommandStats::default();
+        // Cache-as-bitmap entries (children before parents, as core
+        // pushes them) must be rendered before the main commands draw
+        // them as bitmaps. Unsupported filters keep the unfiltered
+        // image and are counted for the summary log (#31).
+        for entry in cache_entries {
+            if !self.render_commands_to_bitmap(&entry.handle, &entry.commands, Some(entry.clear))
+            {
+                self.frame_stats
+                    .bump_unsupported_command("cache entry render");
+                continue;
+            }
+            for filter in &entry.filters {
+                let Some(bitmap) = self.bitmap_from_handle(&entry.handle) else {
+                    break;
+                };
+                match apply_filter_rgba((*bitmap.rgba).clone(), bitmap.width, bitmap.height, filter)
+                {
+                    Some(pixels) => self.update_bitmap_handle(
+                        &entry.handle,
+                        FbBitmap {
+                            width: bitmap.width,
+                            height: bitmap.height,
+                            rgba: Arc::new(pixels),
+                        },
+                    ),
+                    None => {
+                        let name = format!("filter {} unsupported", filter.name());
+                        self.frame_stats.bump_unsupported_command(&name);
+                    }
+                }
+            }
+        }
         let collect_start = std::time::Instant::now();
         let mut vertices = std::mem::take(&mut self.gpu_vertices);
         vertices.clear();
@@ -983,10 +1259,13 @@ impl RenderBackend for FramebufferRenderer {
 
     fn resolve_sync_handle(
         &mut self,
-        _handle: Box<dyn SyncHandle>,
-        _with_rgba: RgbaBufRead,
+        handle: Box<dyn SyncHandle>,
+        with_rgba: RgbaBufRead,
     ) -> Result<(), Error> {
-        Err(Error::Unimplemented("SyncHandle".into()))
+        let handle = Box::<dyn std::any::Any>::downcast::<FbSyncHandle>(handle)
+            .map_err(|_| Error::Unimplemented("SyncHandle".into()))?;
+        with_rgba(&handle.pixels, handle.width_bytes);
+        Ok(())
     }
 }
 
@@ -1475,6 +1754,23 @@ fn mask_pop() {
     });
 }
 
+/// Clear any mask state before/after an offscreen tile, so a mask left
+/// unbalanced by one command list cannot leak into the next tile or frame.
+fn mask_reset() {
+    SW_MASK.with(|m| {
+        let mut s = m.borrow_mut();
+        if s.depth == 0 && !s.writing && s.active_bits == 0 {
+            return;
+        }
+        s.depth = 0;
+        s.writing = false;
+        s.active_bits = 0;
+        for b in s.buf.iter_mut() {
+            *b = 0;
+        }
+    });
+}
+
 #[inline(always)]
 fn write_screen_pixel(fb: TopFb, buf: &mut [u8], x: usize, y: usize, color: Color) {
     if color.a == 0 || x >= TOP_W || y >= TOP_H {
@@ -1529,6 +1825,20 @@ fn write_screen_pixel(fb: TopFb, buf: &mut [u8], x: usize, y: usize, color: Colo
                 buf[idx] = (blended & 0xFF) as u8;
                 buf[idx + 1] = (blended >> 8) as u8;
             }
+        }
+        ctru_sys::GSP_RGBA8_OES => {
+            // Offscreen tile (see render_commands_to_bitmap): the buffer
+            // holds premultiplied RGBA, so the straight-alpha source
+            // color is premultiplied by the same formula the BGR8 arm
+            // uses to blend over an opaque destination.
+            let a = color.a as u32;
+            let ia = 255 - a;
+            buf[idx] = ((color.r as u32 * a + buf[idx] as u32 * ia + 127) / 255) as u8;
+            buf[idx + 1] =
+                ((color.g as u32 * a + buf[idx + 1] as u32 * ia + 127) / 255) as u8;
+            buf[idx + 2] =
+                ((color.b as u32 * a + buf[idx + 2] as u32 * ia + 127) / 255) as u8;
+            buf[idx + 3] = ((a * 255 + buf[idx + 3] as u32 * ia + 127) / 255) as u8;
         }
         _ => {
             if fb.bpp >= 3 {
@@ -1900,6 +2210,23 @@ fn draw_bitmap(fb: TopFb, buf: &mut [u8], bmp: &FbBitmap, transform: &Transform,
             let u = inv_a * sx + inv_c * sy;
             let v = inv_b * sx + inv_d * sy;
             if let Some(color) = sample_bitmap(bmp, u, v, false, smoothed) {
+                // Bitmap pixels are premultiplied; an offscreen tile
+                // re-premultiplies in write_screen_pixel, so recover the
+                // straight color first or alpha would apply twice.
+                let color = if fb.format == ctru_sys::GSP_RGBA8_OES
+                    && color.a > 0
+                    && color.a < 255
+                {
+                    let un = |c: u8| ((u32::from(c) * 255) / u32::from(color.a)).min(255) as u8;
+                    Color {
+                        r: un(color.r),
+                        g: un(color.g),
+                        b: un(color.b),
+                        a: color.a,
+                    }
+                } else {
+                    color
+                };
                 let color = apply_color_transform(color, &transform.color_transform);
                 write_screen_pixel(fb, buf, px, py, color);
             }

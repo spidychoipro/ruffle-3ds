@@ -13,6 +13,8 @@ mod audio;
 #[cfg(target_os = "horizon")]
 mod app;
 
+mod offscreen;
+
 #[cfg(target_os = "horizon")]
 mod renderer;
 
