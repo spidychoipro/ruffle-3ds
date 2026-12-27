@@ -22,7 +22,12 @@ const AUTO_FILE: &str = "/3ds/ruffle/auto";
 const DEV_FLAG: &str = "/3ds/ruffle/dev";
 const DIAG_FLAG: &str = "/3ds/ruffle/diag";
 const PAGE_SIZE: usize = 7;
-const MAX_TICK_MS: f64 = 100.0;
+// Cap only guards against suspend/huge hitches. It must stay well above a
+// slow host frame: at 4 host fps a 100ms cap feeds a 12fps movie only
+// 100ms of simulation per 250ms of real time, so intros/cutscenes crawl at
+// 40% speed and look stuck. Core tick() already bounds catch-up work via
+// max_frames_per_tick and resets any leftover accumulator debt.
+const MAX_TICK_MS: f64 = 500.0;
 const VIEW_W: f64 = 400.0;
 const VIEW_H: f64 = 240.0;
 
@@ -59,6 +64,78 @@ fn menu_combo(keys: KeyPad) -> bool {
 
 fn pointer_click(keys: KeyPad) -> bool {
     keys.intersects(KeyPad::A | KeyPad::R)
+}
+
+/// Latches input edges between player-loop samples.
+///
+/// The loop samples input once per iteration, but a slow scene can take
+/// ~250ms per iteration (tick + render + vblank). A short touch tap or
+/// button press that starts and ends inside that window would otherwise
+/// never be seen: touch would not enter cursor mode and clicks would be
+/// lost. Polling again after tick and after render shrinks the blind
+/// window to the vblank wait, and anything seen is delivered to the next
+/// sample (a press+release pair becomes a full click in one update).
+struct InputLatch {
+    /// Latest held state from the most recent poll.
+    held: KeyPad,
+    /// Union of held states seen since the last sample was taken.
+    held_seen: KeyPad,
+    /// Union of keys_down edges seen since the last sample was taken.
+    down: KeyPad,
+    touch: Option<(u16, u16)>,
+    click_down: bool,
+    click_up: bool,
+    last_click: bool,
+}
+
+impl Default for InputLatch {
+    fn default() -> Self {
+        Self {
+            held: KeyPad::empty(),
+            held_seen: KeyPad::empty(),
+            down: KeyPad::empty(),
+            touch: None,
+            click_down: false,
+            click_up: false,
+            last_click: false,
+        }
+    }
+}
+
+impl InputLatch {
+    fn seed(&mut self, held: KeyPad) {
+        self.held = held;
+        self.last_click = pointer_click(held);
+    }
+
+    fn poll(&mut self, hid: &mut Hid) {
+        hid.scan_input();
+        let held = hid.keys_held();
+        self.held = held;
+        self.held_seen |= held;
+        self.down |= hid.keys_down();
+        if held.contains(KeyPad::TOUCH) {
+            self.touch = Some(hid.touch_position());
+        }
+        let click = pointer_click(held);
+        if click && !self.last_click {
+            self.click_down = true;
+        }
+        if !click && self.last_click {
+            self.click_up = true;
+        }
+        self.last_click = click;
+    }
+
+    /// Clear per-sample accumulators after the loop consumed them.
+    /// `held`/`last_click` persist so edges stay correct across polls.
+    fn clear_sample(&mut self) {
+        self.held_seen = KeyPad::empty();
+        self.down = KeyPad::empty();
+        self.touch = None;
+        self.click_down = false;
+        self.click_up = false;
+    }
 }
 
 type Cursor = Arc<Mutex<Option<(f32, f32)>>>;
@@ -1064,6 +1141,8 @@ impl<'a> App<'a> {
         let mut menu_was_held = menu_combo(held_at_launch);
         // Seed input state so buttons held during launcher A press don't leak into game.
         seed_input_state(&mut input, held_at_launch);
+        let mut latch = InputLatch::default();
+        latch.seed(held_at_launch);
         player.handle_event(PlayerEvent::FocusGained);
         rlog!("input: held-at-launch keys seeded without synthetic press events");
         let mut logged_first_tick = false;
@@ -1086,9 +1165,14 @@ impl<'a> App<'a> {
                 elapsed_ms.min(MAX_TICK_MS)
             };
 
-            self.hid.scan_input();
-            let held = self.hid.keys_held();
-            let down = self.hid.keys_down();
+            latch.poll(&mut self.hid);
+            let held = latch.held;
+            let down = latch.down;
+            let held_seen = latch.held_seen;
+            let latched_touch = latch.touch;
+            let latched_click_down = latch.click_down;
+            let latched_click_up = latch.click_up;
+            latch.clear_sample();
             if down.contains(KeyPad::Y) && self.dev_mode {
                 self.show_perf = !self.show_perf;
                 self.draw_bottom_game_ui(name, self.show_perf, input.pointer.mode);
@@ -1103,15 +1187,16 @@ impl<'a> App<'a> {
             let (sx, sy) = self.hid.circlepad_position();
             let click_held = pointer_click(held);
             let sample = Sample {
-                touch: held
-                    .contains(KeyPad::TOUCH)
-                    .then(|| self.hid.touch_position()),
+                // Latched touch: a tap that already ended still enters
+                // cursor mode at the tapped position.
+                touch: latched_touch,
                 stick: (f64::from(sx) / 156.0, -f64::from(sy) / 156.0),
                 click: click_held,
-                click_down: click_held && !input.last_click,
-                click_up: !click_held && input.last_click,
+                click_down: latched_click_down,
+                click_up: latched_click_up,
                 movement: down.contains(KeyPad::SELECT),
             };
+            let sample_touch = sample.touch;
             #[cfg(feature = "pointer-test")]
             let sample = {
                 let t = started.elapsed().as_secs_f64();
@@ -1135,8 +1220,13 @@ impl<'a> App<'a> {
             let update = input.pointer.update(sample, elapsed_ms / 1000.0);
             input.last_click = click_held;
             if update.mode_changed {
+                rlog!(
+                    "input: pointer mode -> {:?} touch={:?}",
+                    input.pointer.mode,
+                    sample_touch
+                );
                 release_gamepad(&mut player, &mut input);
-                input.blocked_keys |= held;
+                input.blocked_keys |= held | held_seen;
                 self.draw_bottom_game_ui(name, self.show_perf, input.pointer.mode);
             }
             let pointer_dirty = update.dirty;
@@ -1149,7 +1239,7 @@ impl<'a> App<'a> {
             if let Ok(mut visible) = cursor.lock() {
                 *visible = update.visible;
             }
-            sends_gamepad_state(&mut player, &mut input, held);
+            sends_gamepad_state(&mut player, &mut input, held | held_seen);
             let watch = self.dev_mode && input.click_watch > 0;
             if watch {
                 rlog!("click-watch: tick begin frame={:?}", player.current_frame());
@@ -1166,6 +1256,9 @@ impl<'a> App<'a> {
                 logged_first_tick = true;
             }
             metrics.simulated_ms += dt_ms;
+            // Catch taps/presses that happen while tick/render run; they
+            // are latched and delivered to the next sample.
+            latch.poll(&mut self.hid);
 
             if watch {
                 rlog!("click-watch: tick end frame={:?}", player.current_frame());
@@ -1188,6 +1281,7 @@ impl<'a> App<'a> {
                     rlog!("click-watch: render end");
                 }
             }
+            latch.poll(&mut self.hid);
             input.click_watch = input.click_watch.saturating_sub(1);
             metrics.render_ms += render_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -1229,7 +1323,7 @@ impl<'a> App<'a> {
                 let frame_ms_target = 1000.0 / player.frame_rate().max(0.001);
                 let target_fps: f64 = (1000.0 / frame_ms_target).clamp(0.1, 120.0);
                 rlog!(
-                    "{:.1}s window: target {:.1}fps/{:.1}ms | {:.1} tick/s {:.1} render/s {:.1} display/s | tick {:.1}ms render {:.1}ms wait {:.1}ms | sim/real {:.2} | elapsed {:.1}s | mem {}",
+                    "{:.1}s window: target {:.1}fps/{:.1}ms | {:.1} tick/s {:.1} render/s {:.1} display/s | tick {:.1}ms render {:.1}ms wait {:.1}ms | sim/real {:.2} | frame {:?} | elapsed {:.1}s | mem {}",
                     seconds,
                     target_fps,
                     frame_ms_target,
@@ -1240,6 +1334,7 @@ impl<'a> App<'a> {
                     metrics.render_ms / metrics.renders.max(1) as f64,
                     metrics.wait_ms / metrics.ticks.max(1) as f64,
                     metrics.simulated_ms / metrics.real_ms.max(1.0),
+                    player.current_frame(),
                     now.duration_since(started).as_secs_f64(),
                     memory_status(),
                 );
