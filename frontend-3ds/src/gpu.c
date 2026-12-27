@@ -256,15 +256,16 @@ bool ruffle_gpu_draw(const RuffleVertex* source, unsigned count, u32 clear,
 
 void ruffle_gpu_sync(void) {
     if (!ready) return;
-    /* Drain the GPU queue before the CPU touches GPU-visible memory. This is a
-       dummy frame with no geometry, so skip the linear-heap sweep as well. */
-    if (C3D_FrameBegin(0)) C3D_FrameEnd(GX_CMDLIST_FLUSH);
+    /* Drain the GPU queue before the CPU touches GPU-visible memory.
+       C3D_FrameSync waits for the previous frame without submitting an
+       empty dummy frame, which has softlocked on real hardware (#24). */
+    C3D_FrameSync();
 }
 
 void ruffle_gpu_exit(void) {
     if (!ready) return;
     /* Wait for in-flight commands before releasing GPU-visible memory. */
-    if (C3D_FrameBegin(0)) C3D_FrameEnd(GX_CMDLIST_FLUSH);
+    C3D_FrameSync();
     C3D_RenderTargetDelete(target);
     for(unsigned i=0;i<MAX_TEXTURES;++i) if(textures[i].id) {
         C3D_TexDelete(&textures[i].texture);textures[i].id=0;
