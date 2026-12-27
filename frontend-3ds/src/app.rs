@@ -27,7 +27,17 @@ const PAGE_SIZE: usize = 7;
 // owed frames inside the cap: a slow host still advances the timeline by
 // up to this many frames per loop, so scenes always reach later frames
 // instead of nested clips repeating while the main timeline crawls.
-const MAX_CATCHUP_FRAMES: u32 = 12;
+// 4, not 12: the first loop (preload + first tessellation + sound
+// registration) took 1.35s in the 고향만두 Azahar log, and a 12-frame
+// catch-up burst then jumped frame 2 -> 13 in one loop and 13 -> 18
+// in the next. Bursting a second of movie time into ~50ms of real
+// time desyncs timeline/event audio (sounds start and are stopped
+// or enveloped before the mixer thread ever mixes them: BGM silent)
+// and skips the intro the user is watching. 4 frames still covers a
+// 333ms host loop at 12fps; slower hosts run in slow motion but
+// always progress, and excess debt is dropped below instead of
+// being repaid as repeated bursts.
+const MAX_CATCHUP_FRAMES: u32 = 4;
 const VIEW_W: f64 = 400.0;
 const VIEW_H: f64 = 240.0;
 
@@ -1109,6 +1119,15 @@ impl<'a> App<'a> {
         let mut prev_loop_work_ms = 0.0f64;
         let max_min_chunks = ((250.0 / frame_ms).ceil() as u32).clamp(1, 12);
         let mut logged_first_render = false;
+        // tick(0) service throttle. The 2026-12-27 log shows ~150
+        // host loops/s with tick=5.6ms on every owed==0 loop: the
+        // main thread burned most of the guest CPU calling
+        // update_timers+tick(0) (sockets/workers/stream/audio-skew)
+        // between movie frames, starving the csnd mixer thread --
+        // timeline advanced but BGM never sounded. Service at most
+        // every 16ms on idle loops; frame loops always service.
+        let mut last_service = started;
+        let mut timer_debt_ms = 0.0f64;
 
         loop {
             if !self.apt.main_loop() {
@@ -1206,6 +1225,7 @@ impl<'a> App<'a> {
                 rlog!("loop: first tick begin frame={:?} dt_ms={:.2}", player.current_frame(), dt_ms);
             }
             let tick_start = Instant::now();
+            timer_debt_ms += elapsed_ms;
             // Execute every owed movie frame with run_frame() directly.
             // tick() must NOT be called once per owed frame: it is a
             // once-per-host-frame entry point, and besides the
@@ -1275,8 +1295,16 @@ impl<'a> App<'a> {
                 // tick(0), not tick(elapsed): tick() would run frames
                 // through its own accumulator/skew path, double-stepping
                 // against the schedule above. Timers still get real time.
-                player.update_timers(FloatDuration::from_millis(elapsed_ms.min(frame_ms)));
-                player.tick(FloatDuration::from_millis(0.0));
+                if last_service.elapsed() >= Duration::from_millis(16) {
+                    // Timers advance by real elapsed time once, capped
+                    // at one movie frame so a hitch does not jump them.
+                    player.update_timers(FloatDuration::from_millis(
+                        timer_debt_ms.min(frame_ms),
+                    ));
+                    player.tick(FloatDuration::from_millis(0.0));
+                    timer_debt_ms = 0.0;
+                    last_service = Instant::now();
+                }
                 if !player.is_playing() {
                     sim_clock_ms = target_sim_ms;
                 }
@@ -1289,8 +1317,16 @@ impl<'a> App<'a> {
                     ticked_ms += frame_ms;
                     frames_since_render += 1;
                 }
-                player.update_timers(FloatDuration::from_millis(ticked_ms));
+                // Timers get real elapsed time, not ticked_ms plus the
+                // idle-loop elapsed time (that double-counted and ran
+                // timers at ~2x). Cap at the movie time just executed
+                // plus one frame, so catch-up bursts do not jump them.
+                player.update_timers(FloatDuration::from_millis(
+                    timer_debt_ms.min(ticked_ms + frame_ms),
+                ));
                 player.tick(FloatDuration::from_millis(0.0));
+                timer_debt_ms = 0.0;
+                last_service = Instant::now();
                 // Only the clock-owed portion advances the schedule.
                 // Escalated frames correct a clock that under-reported
                 // real loop time; counting them would put sim ahead of
@@ -1302,7 +1338,10 @@ impl<'a> App<'a> {
                 // resync instead of spiralling for minutes. Debt inside
                 // the cap is never dropped.
                 if target_sim_ms - sim_clock_ms > frame_ms * f64::from(MAX_CATCHUP_FRAMES) {
-                    sim_clock_ms = target_sim_ms - frame_ms * f64::from(MAX_CATCHUP_FRAMES);
+                    // Drop the excess outright. Keeping a full cap of
+                    // debt made the next loop burst again (12 then 5
+                    // frames), skipping intro and desyncing audio.
+                    sim_clock_ms = target_sim_ms - frame_ms;
                 }
             }
             let behind_ms = target_sim_ms - sim_clock_ms;
@@ -1425,8 +1464,14 @@ impl<'a> App<'a> {
             // reports as one movie frame owed. Pace only a truly idle
             // loop (nothing owed, nothing rendered) with a short sleep
             // so a fast host does not spin.
-            if owed_chunks == 0 && !rendered_this_loop {
-                std::thread::sleep(Duration::from_millis(1));
+            if owed_chunks == 0 {
+                // Sleep until the next frame is due (capped at 8ms so
+                // input sampling stays responsive). Sleeping 1ms left
+                // the loop spinning at ~150/s, starving the audio
+                // mixer thread on the same guest core.
+                let until_due_ms = sim_clock_ms + frame_ms * 0.25 - target_sim_ms;
+                let sleep_ms = until_due_ms.clamp(1.0, 8.0);
+                std::thread::sleep(Duration::from_secs_f64(sleep_ms / 1000.0));
             }
             metrics.wait_ms += wait_start.elapsed().as_secs_f64() * 1000.0;
             metrics.real_ms += frame_start.elapsed().as_secs_f64() * 1000.0;
