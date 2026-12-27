@@ -247,10 +247,10 @@ bool ruffle_gpu_draw(const RuffleVertex* source, unsigned count, u32 clear,
                 break;
         }
     }
-    /* Vertex data and textures are already flushed to memory (below / on upload),
-       so tell citro3d the command list is flushed and let it skip the full
-       linear-heap data-cache sweep it otherwise does on every FrameEnd. */
-    C3D_FrameEnd(GX_CMDLIST_FLUSH);
+    /* Let citro3d do its normal cache flush on FrameEnd. Passing
+       GX_CMDLIST_FLUSH skipped the linear-heap data-cache sweep, which may
+       keep GPU commands from reaching the GPU on real hardware (#24). */
+    C3D_FrameEnd(0);
     return true;
 }
 
