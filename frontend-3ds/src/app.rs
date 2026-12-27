@@ -174,6 +174,10 @@ pub fn run() {
         app.hid.keys_held()
     };
 
+    // Key repeat for list navigation: hold a direction to keep scrolling,
+    // like the Homebrew Launcher. (key, frames held)
+    let mut repeat: Option<(KeyPad, u32)> = None;
+
     while app.apt.main_loop() {
         if let Some(msg) = app.fatal.take() {
             app.show_fatal(&msg);
@@ -190,7 +194,38 @@ pub fn run() {
         app.hid.scan_input();
         let held = app.hid.keys_held();
         blocked_launcher &= held;
-        let input = app.hid.keys_down() & !blocked_launcher;
+        let mut input = app.hid.keys_down() & !blocked_launcher;
+
+        const REPEAT_KEYS: KeyPad = KeyPad::DPAD_UP
+            .union(KeyPad::DPAD_DOWN)
+            .union(KeyPad::DPAD_LEFT)
+            .union(KeyPad::DPAD_RIGHT)
+            .union(KeyPad::L)
+            .union(KeyPad::R);
+        let repeatable = held & REPEAT_KEYS & !blocked_launcher;
+        match repeat {
+            Some((key, frames)) if repeatable.contains(key) => {
+                let frames = frames + 1;
+                // ~0.3s initial delay, then repeat every ~4 frames.
+                if frames >= 18 && (frames - 18) % 4 == 0 {
+                    input |= key;
+                }
+                repeat = Some((key, frames));
+            }
+            _ => {
+                repeat = [
+                    KeyPad::DPAD_UP,
+                    KeyPad::DPAD_DOWN,
+                    KeyPad::DPAD_LEFT,
+                    KeyPad::DPAD_RIGHT,
+                    KeyPad::L,
+                    KeyPad::R,
+                ]
+                .into_iter()
+                .find(|key| repeatable.contains(*key))
+                .map(|key| (key, 0));
+            }
+        }
 
         if input.contains(KeyPad::START) {
             break;
@@ -281,6 +316,11 @@ struct FileEntry {
     path: PathBuf,
     name: String,
     kind: EntryKind,
+    /// Precomputed at refresh time so scrolling never touches the SD card.
+    size: u64,
+    sort_key: String,
+    /// Cached SWF header summary, filled lazily on first selection.
+    info: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -429,10 +469,14 @@ impl<'a> App<'a> {
                             .unwrap_or_default()
                             .to_string_lossy()
                             .to_string();
+                        let sort_key = name.to_lowercase();
                         self.entries.push(FileEntry {
                             path,
                             name,
                             kind: EntryKind::Dir,
+                            size: 0,
+                            sort_key,
+                            info: None,
                         });
                     } else if path
                         .extension()
@@ -444,10 +488,14 @@ impl<'a> App<'a> {
                             .unwrap_or_default()
                             .to_string_lossy()
                             .to_string();
+                        let sort_key = name.to_lowercase();
                         self.entries.push(FileEntry {
                             path,
                             name,
                             kind: EntryKind::Swf,
+                            size: meta.len(),
+                            sort_key,
+                            info: None,
                         });
                     }
                 }
@@ -463,7 +511,7 @@ impl<'a> App<'a> {
         self.entries.sort_by(|a, b| match (a.kind, b.kind) {
             (EntryKind::Dir, EntryKind::Swf) => std::cmp::Ordering::Less,
             (EntryKind::Swf, EntryKind::Dir) => std::cmp::Ordering::Greater,
-            _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            _ => a.sort_key.cmp(&b.sort_key),
         });
         self.cursor = self.cursor.min(self.entries.len().saturating_sub(1));
     }
@@ -521,6 +569,18 @@ impl<'a> App<'a> {
         let page = self.cursor / PAGE_SIZE;
         let page_start = page * PAGE_SIZE;
 
+        // Fill the header-info cache for the selected SWF once; afterwards
+        // scrolling back to it costs no SD I/O at all.
+        let uncached_path = self.entries.get(self.cursor).and_then(|entry| {
+            (entry.kind == EntryKind::Swf && entry.info.is_none()).then(|| entry.path.clone())
+        });
+        if let Some(path) = uncached_path {
+            let info = self.describe_swf(&path);
+            if let Some(entry) = self.entries.get_mut(self.cursor) {
+                entry.info = Some(info);
+            }
+        }
+
         if let Some(top) = top {
             unsafe {
                 let buf = top.as_mut_slice();
@@ -550,7 +610,7 @@ impl<'a> App<'a> {
                         12.0,
                         68.0,
                         14.0,
-                        "Selected",
+                        &format!("Selected  {}/{}", self.cursor + 1, self.entries.len()),
                         (150, 190, 220),
                     );
                     crate::ui_text::draw_text_ellipsis(
@@ -591,7 +651,7 @@ impl<'a> App<'a> {
                             );
                         }
                         EntryKind::Swf => {
-                            let size = fs::metadata(&entry.path).map_or(0, |m| m.len());
+                            let size = entry.size;
                             crate::ui_text::draw_text(
                                 &mut fb,
                                 12.0,
@@ -600,13 +660,13 @@ impl<'a> App<'a> {
                                 &format!("SWF  {} bytes", size),
                                 (200, 200, 200),
                             );
-                            let info = self.describe_swf(&entry.path);
+                            let info = entry.info.as_deref().unwrap_or("");
                             crate::ui_text::draw_text_ellipsis(
                                 &mut fb,
                                 12.0,
                                 160.0,
                                 13.0,
-                                &info,
+                                info,
                                 (170, 220, 170),
                                 376.0,
                             );
@@ -683,8 +743,14 @@ impl<'a> App<'a> {
                     28.0,
                     12.0,
                     &format!(
-                        "{}  {}/{}",
+                        "{}  {}/{}  page {}/{}",
                         self.current_dir.display(),
+                        if self.entries.is_empty() {
+                            0
+                        } else {
+                            self.cursor + 1
+                        },
+                        self.entries.len(),
                         page + 1,
                         self.page_count()
                     ),
@@ -756,15 +822,17 @@ impl<'a> App<'a> {
             let _ = renderer::capture_ppm(ctru_sys::GFX_TOP, "/3ds/ruffle/launcher-top.ppm");
             let _ = renderer::capture_ppm(ctru_sys::GFX_BOTTOM, "/3ds/ruffle/launcher-bottom.ppm");
         }
-        rlog!(
-            "launcher: dir={} page={}/{} selected={}",
+        if self.dev_mode {
+            rlog!(
+                "launcher: dir={} page={}/{} selected={}",
             self.current_dir.display(),
             page + 1,
             self.page_count(),
-            self.selected_entry()
-                .map(|e| e.name.as_str())
-                .unwrap_or("<none>")
-        );
+                self.selected_entry()
+                    .map(|e| e.name.as_str())
+                    .unwrap_or("<none>")
+            );
+        }
     }
 
     fn draw_details(&mut self) {
@@ -772,10 +840,20 @@ impl<'a> App<'a> {
     }
 
     fn describe_swf(&self, path: &Path) -> String {
-        let bytes = match fs::read(path) {
-            Ok(bytes) => bytes,
+        // Header-only: read just a prefix of the file. The stage size, frame
+        // rate, frame count and FileAttributes tag all live at the very start
+        // of the (de)compressed stream, so a truncated stream still parses
+        // the header. Scrolling must never read/decompress a whole SWF.
+        const HEADER_PREFIX_BYTES: u64 = 64 * 1024;
+        let file = match fs::File::open(path) {
+            Ok(file) => file,
             Err(error) => return format!("Could not read header: {error}"),
         };
+        use std::io::Read as _;
+        let mut bytes = Vec::new();
+        if let Err(error) = file.take(HEADER_PREFIX_BYTES).read_to_end(&mut bytes) {
+            return format!("Could not read header: {error}");
+        }
         let buf = match swf::read::decompress_swf(&bytes[..]) {
             Ok(buf) => buf,
             Err(error) => return format!("Could not parse header: {error}"),
