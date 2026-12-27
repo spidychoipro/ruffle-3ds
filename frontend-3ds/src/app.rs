@@ -1106,7 +1106,7 @@ impl<'a> App<'a> {
         // actually progresses. Reaching later scenes beats exact speed
         // on a host that cannot render at movie rate anyway.
         let mut single_frame_render_loops = 0u32;
-        let max_min_chunks = ((60.0 / player.frame_rate().max(1.0)).ceil() as u32).clamp(1, 5);
+        let max_min_chunks = ((250.0 / frame_ms).ceil() as u32).clamp(1, 12);
         let mut logged_first_render = false;
 
         loop {
@@ -1238,7 +1238,9 @@ impl<'a> App<'a> {
             // -> at least 2 frames/loop, 8+ -> 3, 12+ -> 4, 16+ -> cap.
             // Any idle (chunks==0) loop resets this below, so a host that
             // keeps up never escalates.
-            let min_chunks = if single_frame_render_loops >= 16 {
+            let min_chunks = if elapsed_ms >= frame_ms * 0.85 {
+                1
+            } else if single_frame_render_loops >= 16 {
                 max_min_chunks
             } else if single_frame_render_loops >= 12 {
                 4.min(max_min_chunks)
@@ -1270,6 +1272,9 @@ impl<'a> App<'a> {
                 }
             } else {
                 for _ in 0..chunks {
+                    if ticked_ms > 0.0 && !player.is_playing() {
+                        break;
+                    }
                     player.run_frame();
                     ticked_ms += frame_ms;
                     frames_since_render += 1;
@@ -1331,7 +1336,7 @@ impl<'a> App<'a> {
             let skip_render = logged_first_render
                 && frames_since_render < 24
                 && !pointer_dirty
-                && (behind || chunks > 1 || (escalated && loop_count % 2 == 1));
+                && (behind || owed_chunks > 1 || (escalated && loop_count % 2 == 1));
             let mut rendered_this_loop = false;
             if (player.needs_render() || pointer_dirty) && !skip_render {
                 rendered_this_loop = true;
@@ -1368,7 +1373,9 @@ impl<'a> App<'a> {
             // the schedule alone is sufficient then.
             if owed_chunks == 1 && (rendered_this_loop || escalated) {
                 single_frame_render_loops = single_frame_render_loops.saturating_add(1);
-            } else if owed_chunks != 1 {
+            } else if owed_chunks == 0 {
+                single_frame_render_loops = single_frame_render_loops.saturating_sub(1);
+            } else if owed_chunks > 1 {
                 single_frame_render_loops = 0;
             }
 
@@ -1413,7 +1420,7 @@ impl<'a> App<'a> {
             metrics.wait_ms += wait_start.elapsed().as_secs_f64() * 1000.0;
             metrics.real_ms += frame_start.elapsed().as_secs_f64() * 1000.0;
             loop_count += 1;
-            if loop_count <= 10 || loop_count % 30 == 0 {
+            if loop_count <= 30 || loop_count % 30 == 0 {
                 rlog!(
                     "loop: #{} frame={:?} elapsed={:.1}ms owed={} chunks={} min={} single={} tick={:.1}ms render={:.1}ms behind={:.1}ms skipped={}",
                     loop_count,
