@@ -22,10 +22,12 @@ const AUTO_FILE: &str = "/3ds/ruffle/auto";
 const DEV_FLAG: &str = "/3ds/ruffle/dev";
 const DIAG_FLAG: &str = "/3ds/ruffle/diag";
 const PAGE_SIZE: usize = 7;
-// Cap only guards suspend/hitch. A 100ms cap made slow hosts run the
-// movie at a fraction of real time: nested clips looped visibly while the
-// main timeline never reached the next scene (intro segment repeating).
-const MAX_TICK_MS: f64 = 500.0;
+// Max movie frames executed in one host loop while catching up to the
+// absolute schedule. This bounds input latency without ever discarding
+// owed frames inside the cap: a slow host still advances the timeline by
+// up to this many frames per loop, so scenes always reach later frames
+// instead of nested clips repeating while the main timeline crawls.
+const MAX_CATCHUP_FRAMES: u32 = 12;
 const VIEW_W: f64 = 400.0;
 const VIEW_H: f64 = 240.0;
 
@@ -1079,7 +1081,14 @@ impl<'a> App<'a> {
         rlog!("input: held-at-launch keys seeded without synthetic press events");
         let mut logged_first_tick = false;
         let mut renders_skipped_in_a_row = 0u32;
-        let mut last_render = Instant::now() - Duration::from_secs(1);
+        // Absolute movie schedule: simulated time is tracked against the
+        // wall clock from loop start, not derived from the previous
+        // loop's duration. Deriving dt from the previous loop (and then
+        // capping/budgeting it) permanently discards owed frames on a
+        // slow host: every loop falls further behind, nested clips loop
+        // visibly, and the main timeline never reaches the next scene.
+        let mut sim_clock_ms = 0.0f64;
+        let mut frames_since_render = 0u32;
         let mut loop_count = 0u64;
         let mut logged_first_render = false;
 
@@ -1092,13 +1101,13 @@ impl<'a> App<'a> {
             let frame_start = Instant::now();
             let elapsed_ms = frame_start.duration_since(last_frame).as_secs_f64() * 1000.0;
             last_frame = frame_start;
-            // The primed first dt may exceed MAX_TICK_MS for very low fps
-            // movies; that is intentional so frame 1 runs before render 1.
-            let dt_ms = if metrics.ticks == 0 {
-                elapsed_ms.max(frame_ms)
-            } else {
-                elapsed_ms.min(MAX_TICK_MS)
-            };
+            // Movie time that should have elapsed by now. The +frame_ms
+            // primes frame 1 to run before the first render even for
+            // low-fps movies (12fps = 83ms frame).
+            let target_sim_ms =
+                frame_start.duration_since(started).as_secs_f64() * 1000.0 + frame_ms;
+            let owed_ms = target_sim_ms - sim_clock_ms;
+            let dt_ms = owed_ms.max(0.0);
 
             self.hid.scan_input();
             let held = self.hid.keys_held();
@@ -1172,41 +1181,54 @@ impl<'a> App<'a> {
                 rlog!("loop: first tick begin frame={:?} dt_ms={:.2}", player.current_frame(), dt_ms);
             }
             let tick_start = Instant::now();
-            // Split dt into frame-sized chunks and tick once per chunk.
+            // Execute every owed movie frame, one frame-sized tick each.
             // A single tick(dt) does NOT guarantee dt worth of frames:
             // the core caps frames per tick with a heuristic based on
             // average run_frame() cost (clamped to 1..=5) and then
             // resets its accumulator, discarding the remaining debt.
-            // On a slow host that heuristic drops to 1, so the timeline
-            // advances one frame per host loop (~4fps in Azahar) no
-            // matter how large dt is: short looping clips repeat while
-            // the main timeline never reaches later frames (e.g. the
-            // character clip at frame 41 of a 12fps intro). Each
-            // frame-sized chunk tick runs at least one frame, so owed
-            // frames actually execute; rendering still happens once,
-            // drawing only the latest frame. Bounded two ways: at most
-            // 8 chunks, and stop early if ticking already took longer
-            // than the previous loop (dropping the rest of the debt
-            // instead of spiralling when run_frame() itself is slow).
-            let chunks = ((dt_ms / frame_ms).ceil() as u32).clamp(1, 8);
-            let chunk_ms = dt_ms / f64::from(chunks);
-            // Budget must NOT scale with the previous loop: ticking for a
-            // whole previous-loop duration and then rendering makes every
-            // loop longer than the last (tick 250ms + render 250ms ->
-            // dt 500ms -> tick 500ms ...), so the timeline crawls and
-            // even the 5s window log is starved. Cap tick work at two
-            // movie frames; owed frames beyond that are dropped, and
-            // render throttling below keeps the loop short enough that
-            // the debt does not accumulate in the first place.
-            let tick_budget_ms = frame_ms * 2.0;
+            // Each frame-sized chunk tick runs at least one frame.
+            //
+            // There is deliberately NO wall-clock tick budget and no
+            // early break: the previous budget (two movie frames of
+            // wall time) broke out after the first chunk whenever
+            // run_frame() was slow, discarding the rest of the debt
+            // forever -- the timeline advanced one frame, then the
+            // scene repeated. The only bound is MAX_CATCHUP_FRAMES
+            // chunks per loop; debt beyond that (suspend/hitch) is
+            // dropped by resyncing sim_clock_ms, but the frames inside
+            // the cap always execute, so the timeline monotonically
+            // reaches later frames on any host speed.
+            let chunks = if player.is_playing() {
+                ((owed_ms / frame_ms).round() as i64).clamp(0, i64::from(MAX_CATCHUP_FRAMES))
+                    as u32
+            } else {
+                0
+            };
             let mut ticked_ms = 0.0;
-            for _ in 0..chunks {
-                player.tick(FloatDuration::from_millis(chunk_ms));
-                ticked_ms += chunk_ms;
-                if tick_start.elapsed().as_secs_f64() * 1000.0 > tick_budget_ms {
-                    break;
+            if chunks == 0 {
+                // Ahead of schedule (or suspended): still service
+                // timers/audio/input with the real elapsed time, but do
+                // not advance the movie schedule. While suspended, drop
+                // the debt so resuming does not burst.
+                player.tick(FloatDuration::from_millis(elapsed_ms.min(frame_ms)));
+                if !player.is_playing() {
+                    sim_clock_ms = target_sim_ms;
+                }
+            } else {
+                for _ in 0..chunks {
+                    player.tick(FloatDuration::from_millis(frame_ms));
+                    ticked_ms += frame_ms;
+                    frames_since_render += 1;
+                }
+                sim_clock_ms += ticked_ms;
+                // Debt beyond the catch-up cap (long suspend/hitch):
+                // resync instead of spiralling for minutes. Debt inside
+                // the cap is never dropped.
+                if target_sim_ms - sim_clock_ms > frame_ms * f64::from(MAX_CATCHUP_FRAMES) {
+                    sim_clock_ms = target_sim_ms - frame_ms * f64::from(MAX_CATCHUP_FRAMES);
                 }
             }
+            let behind_ms = target_sim_ms - sim_clock_ms;
             let tick_elapsed_ms = tick_start.elapsed().as_secs_f64() * 1000.0;
             metrics.tick_ms += tick_elapsed_ms;
             metrics.ticks += 1;
@@ -1224,24 +1246,23 @@ impl<'a> App<'a> {
                 rlog!("click-watch: tick end frame={:?}", player.current_frame());
             }
             let render_start = Instant::now();
-            // Frame-skip when behind: tessellating/rendering is the most
-            // expensive part of the loop on this host. If a loop already
-            // took well over one movie frame, rendering every loop starves
-            // tick() and the timeline falls further behind real time, so
-            // short looping clips repeat while the main timeline barely
-            // moves. Skip up to two renders in a row (never for pointer
-            // feedback); the next render draws the latest frame.
-            // Throttle display to ~5fps while behind instead of forcing
-            // a render every third loop: tessellating a 15k-vertex scene
-            // is the loop's most expensive part, and forcing it starves
-            // tick() so the main timeline never reaches later frames.
-            // The first render is never skipped.
-            let behind = elapsed_ms > frame_ms * 1.5;
-            let render_due = last_render.elapsed() >= Duration::from_millis(200);
-            let skip_render = behind && logged_first_render && !render_due && !pointer_dirty;
+            // Skip rendering while still behind the schedule. The old
+            // wall-clock throttle (render if 200ms since last render)
+            // never throttled a slow host: if one loop takes 250ms, a
+            // render is always "due", so tessellation ran every loop
+            // and starved tick(). Now render only once caught up
+            // (behind_ms within one frame), for pointer feedback, or
+            // after 48 unrendered movie frames as a visual safety net.
+            // Tick-only loops are short, so the schedule is recovered
+            // and the next render draws the latest frame.
+            let behind = behind_ms > frame_ms;
+            let skip_render = behind
+                && logged_first_render
+                && frames_since_render < 48
+                && !pointer_dirty;
             if (player.needs_render() || pointer_dirty) && !skip_render {
                 renders_skipped_in_a_row = 0;
-                last_render = Instant::now();
+                frames_since_render = 0;
                 if watch {
                     rlog!("click-watch: render begin");
                 }
@@ -1295,20 +1316,22 @@ impl<'a> App<'a> {
             // Waiting for vblank after an already-overlong loop only
             // adds latency (and in an emulator can pace the loop to the
             // emulated refresh); only pace when ahead of schedule.
-            if elapsed_ms <= frame_ms * 1.5 {
+            if !behind {
                 self.gfx.wait_for_vblank();
             }
             metrics.wait_ms += wait_start.elapsed().as_secs_f64() * 1000.0;
             metrics.real_ms += frame_start.elapsed().as_secs_f64() * 1000.0;
             loop_count += 1;
-            if loop_count <= 12 {
+            if loop_count <= 20 {
                 rlog!(
-                    "loop: #{} frame={:?} elapsed={:.1}ms tick={:.1}ms render={:.1}ms skipped={}",
+                    "loop: #{} frame={:?} elapsed={:.1}ms chunks={} tick={:.1}ms render={:.1}ms behind={:.1}ms skipped={}",
                     loop_count,
                     player.current_frame(),
                     elapsed_ms,
+                    chunks,
                     tick_elapsed_ms,
                     render_elapsed_ms,
+                    behind_ms,
                     renders_skipped_in_a_row,
                 );
             }
