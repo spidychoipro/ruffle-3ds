@@ -774,16 +774,27 @@ impl RenderBackend for FramebufferRenderer {
         let mut gpu_stats = CommandStats::default();
         let mut plan = std::mem::take(&mut self.gpu_plan);
         plan.reset();
-        let eligible = self.gpu
-            && collect_gpu_commands(
+        let collected = collect_gpu_commands(
                 &commands,
                 &Transform::default(),
                 &mut vertices,
                 &mut gpu_stats,
                 &mut plan,
                 self,
-            )
-            && plan.balanced();
+            );
+        // A frame with draw commands but zero collected vertices means
+        // tessellation/mask slicing produced nothing drawable; presenting
+        // that as a successful GPU clear would blank the screen and hide
+        // the failure. Fall back to software, which rasterizes the same
+        // commands independently. Truly empty frames (no commands) may
+        // still clear on the GPU.
+        let has_draw_commands = gpu_stats.render_shape > 0
+            || gpu_stats.render_bitmap > 0
+            || gpu_stats.draw_rect > 0;
+        let eligible = self.gpu
+            && collected
+            && plan.balanced()
+            && !(has_draw_commands && vertices.is_empty());
         if eligible {
             plan.texture(0, 0, vertices.len());
             if let Some((x, y)) = self.cursor.lock().ok().and_then(|g| *g) {
@@ -825,7 +836,7 @@ impl RenderBackend for FramebufferRenderer {
         self.gpu_vertices = vertices;
         if accelerated {
             self.gpu_last_frame = true;
-            if !self.gpu_frame_logged {
+            if !self.gpu_frame_logged && !self.gpu_vertices.is_empty() {
                 crate::rlog!(
                     "renderer: GPU vector frame, {} vertices",
                     self.gpu_vertices.len()
