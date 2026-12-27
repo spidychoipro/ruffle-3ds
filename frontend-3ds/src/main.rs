@@ -7,6 +7,11 @@ mod gpu_commands;
 #[cfg(target_os = "horizon")]
 mod pointer_input;
 
+// Pure mapping logic: also compiled under `test` so the profile
+// tables are unit-tested on the host (`cargo test -p ruffle_3ds`).
+#[cfg(any(target_os = "horizon", test))]
+mod input_profile;
+
 #[cfg(target_os = "horizon")]
 mod audio;
 

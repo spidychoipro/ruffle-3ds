@@ -57,22 +57,39 @@ File browser:
 | X | Refresh |
 | START | Exit |
 
-In game:
+In game, buttons send Flash keys through a generic **input profile**.
+Press **L + R together** (in movement mode) to cycle profiles; the
+bottom screen always shows the current profile and its mapping. The
+choice is kept when you return to the file list and launch another
+game, but resets to Classic on restart.
 
-| 3DS input | Flash input |
+| Profile | D-pad / Circle Pad | A / B / X / Y | L / R | START |
+|---|---|---|---|---|
+| 1 Classic (default) | Arrow keys | Enter / Escape / X / Y | Shift / Control | Enter |
+| 2 Arrows + Space | Arrow keys | Space / Z / Enter / Escape | Shift / Control | Enter |
+| 3 WASD + Space | WASD | Space / Z / Enter / Escape | Shift / Control | Enter |
+| 4 Dual WASD+Arrows | WASD | Arrow keys (X up, B down, Y left, A right) | Space / E | P |
+| 5 Dual Arrows+WASD | Arrow keys | WASD (X = W, B = S, Y = A, A = D) | Space / E | P |
+| 6 Mouse | D-pad arrows; Circle Pad aims cursor | Space / Space / Z / Enter | Shift / Control | Escape |
+
+The dual profiles give two independent axes at once (left thumb moves,
+right thumb aims, e.g. WASD + arrow keys in opposite directions).
+Holding one trigger and then pressing the other still sends both keys
+(Shift+Control, Space+E); only pressing L and R in the same frame
+cycles the profile.
+
+| 3DS input | Action |
 |---|---|
-| D-pad / Circle Pad | Arrow keys |
-| A | Enter |
-| B | Escape |
-| X | X key |
-| Y | Y key |
-| L | Shift |
-| R | Control |
-| Touch (bottom screen) | Mouse move / click |
-| L + R | Mouse click |
+| Touch (bottom screen) | Enter cursor (mouse) mode / aim |
+| Circle Pad (cursor mode) | Move mouse cursor |
+| A or R (cursor mode) | Mouse click / hold to drag |
+| SELECT | Back to movement mode / hide cursor |
+| L + R (movement mode) | Next input profile |
 | SELECT + START | Back to file list |
 
-Space, Z, and WASD are **not mapped yet** ([#21](https://github.com/spidychoipro/ruffle-3ds/issues/21)), so games that need them (or simultaneous WASD + arrow keys) cannot be played properly yet.
+In cursor mode the Circle Pad, A, and R are mouse controls and do not
+send keys (L still sends Shift in the Mouse profile). SELECT is
+reserved by the frontend, so no profile maps it to Escape.
 
 ## Known issues
 
@@ -86,7 +103,7 @@ Verified facts, separated from speculation; details and evidence are in each iss
 - [#12](https://github.com/spidychoipro/ruffle-3ds/issues/12) Sprites can appear flipped upside down.
 - [#25](https://github.com/spidychoipro/ruffle-3ds/issues/25) Gradients are vertex-color approximations; radial/repeating gradients are inaccurate.
 - [#26](https://github.com/spidychoipro/ruffle-3ds/issues/26) No device font registered; dynamic Korean/English text may not appear.
-- [#21](https://github.com/spidychoipro/ruffle-3ds/issues/21) Space/Z/WASD input not mapped; dual-axis (WASD + arrows) input not supported yet.
+- [#21](https://github.com/spidychoipro/ruffle-3ds/issues/21) Input profiles (Space/Z/WASD, dual-axis) are implemented but not yet verified on real hardware; there is no Q key or per-game remapping yet.
 - [#22](https://github.com/spidychoipro/ruffle-3ds/issues/22) External files, SharedObject saves, and network backends are not connected.
 - [#33](https://github.com/spidychoipro/ruffle-3ds/issues/33) AVM2 dynamic loading (`loadBytes`) and network/projector dependencies need graceful failure handling.
 - [#17](https://github.com/spidychoipro/ruffle-3ds/issues/17) / [#18](https://github.com/spidychoipro/ruffle-3ds/issues/18) AlphaMask and Blend modes are incomplete.
