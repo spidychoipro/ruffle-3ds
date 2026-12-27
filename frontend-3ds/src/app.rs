@@ -1079,6 +1079,8 @@ impl<'a> App<'a> {
         rlog!("input: held-at-launch keys seeded without synthetic press events");
         let mut logged_first_tick = false;
         let mut renders_skipped_in_a_row = 0u32;
+        let mut last_render = Instant::now() - Duration::from_secs(1);
+        let mut loop_count = 0u64;
         let mut logged_first_render = false;
 
         loop {
@@ -1188,7 +1190,15 @@ impl<'a> App<'a> {
             // instead of spiralling when run_frame() itself is slow).
             let chunks = ((dt_ms / frame_ms).ceil() as u32).clamp(1, 8);
             let chunk_ms = dt_ms / f64::from(chunks);
-            let tick_budget_ms = elapsed_ms.max(frame_ms * 2.0);
+            // Budget must NOT scale with the previous loop: ticking for a
+            // whole previous-loop duration and then rendering makes every
+            // loop longer than the last (tick 250ms + render 250ms ->
+            // dt 500ms -> tick 500ms ...), so the timeline crawls and
+            // even the 5s window log is starved. Cap tick work at two
+            // movie frames; owed frames beyond that are dropped, and
+            // render throttling below keeps the loop short enough that
+            // the debt does not accumulate in the first place.
+            let tick_budget_ms = frame_ms * 2.0;
             let mut ticked_ms = 0.0;
             for _ in 0..chunks {
                 player.tick(FloatDuration::from_millis(chunk_ms));
@@ -1197,7 +1207,8 @@ impl<'a> App<'a> {
                     break;
                 }
             }
-            metrics.tick_ms += tick_start.elapsed().as_secs_f64() * 1000.0;
+            let tick_elapsed_ms = tick_start.elapsed().as_secs_f64() * 1000.0;
+            metrics.tick_ms += tick_elapsed_ms;
             metrics.ticks += 1;
             if !logged_first_tick {
                 rlog!("loop: first tick end frame={:?}", player.current_frame());
@@ -1220,10 +1231,17 @@ impl<'a> App<'a> {
             // short looping clips repeat while the main timeline barely
             // moves. Skip up to two renders in a row (never for pointer
             // feedback); the next render draws the latest frame.
+            // Throttle display to ~5fps while behind instead of forcing
+            // a render every third loop: tessellating a 15k-vertex scene
+            // is the loop's most expensive part, and forcing it starves
+            // tick() so the main timeline never reaches later frames.
+            // The first render is never skipped.
             let behind = elapsed_ms > frame_ms * 1.5;
-            let skip_render = behind && renders_skipped_in_a_row < 2 && !pointer_dirty;
+            let render_due = last_render.elapsed() >= Duration::from_millis(200);
+            let skip_render = behind && logged_first_render && !render_due && !pointer_dirty;
             if (player.needs_render() || pointer_dirty) && !skip_render {
                 renders_skipped_in_a_row = 0;
+                last_render = Instant::now();
                 if watch {
                     rlog!("click-watch: render begin");
                 }
@@ -1244,7 +1262,8 @@ impl<'a> App<'a> {
                 metrics.renders_skipped += 1;
             }
             input.click_watch = input.click_watch.saturating_sub(1);
-            metrics.render_ms += render_start.elapsed().as_secs_f64() * 1000.0;
+            let render_elapsed_ms = render_start.elapsed().as_secs_f64() * 1000.0;
+            metrics.render_ms += render_elapsed_ms;
 
             #[cfg(feature = "pointer-test")]
             for (index, second) in [17.0, 20.0, 25.0].into_iter().enumerate() {
@@ -1273,12 +1292,29 @@ impl<'a> App<'a> {
             }
 
             let wait_start = Instant::now();
-            self.gfx.wait_for_vblank();
+            // Waiting for vblank after an already-overlong loop only
+            // adds latency (and in an emulator can pace the loop to the
+            // emulated refresh); only pace when ahead of schedule.
+            if elapsed_ms <= frame_ms * 1.5 {
+                self.gfx.wait_for_vblank();
+            }
             metrics.wait_ms += wait_start.elapsed().as_secs_f64() * 1000.0;
             metrics.real_ms += frame_start.elapsed().as_secs_f64() * 1000.0;
+            loop_count += 1;
+            if loop_count <= 12 {
+                rlog!(
+                    "loop: #{} frame={:?} elapsed={:.1}ms tick={:.1}ms render={:.1}ms skipped={}",
+                    loop_count,
+                    player.current_frame(),
+                    elapsed_ms,
+                    tick_elapsed_ms,
+                    render_elapsed_ms,
+                    renders_skipped_in_a_row,
+                );
+            }
 
             let now = Instant::now();
-            if now.duration_since(window_start) >= Duration::from_secs(5) {
+            if now.duration_since(window_start) >= Duration::from_secs(1) {
                 let seconds = now.duration_since(window_start).as_secs_f64().max(0.001);
                 let displays = presents.swap(0, std::sync::atomic::Ordering::Relaxed);
                 let frame_ms_target = 1000.0 / player.frame_rate().max(0.001);
