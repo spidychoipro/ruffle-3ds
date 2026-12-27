@@ -1044,7 +1044,13 @@ impl<'a> App<'a> {
         name: &str,
     ) {
         let started = Instant::now();
-        let mut last_frame = started;
+        // Prime the first tick with a full frame duration. Otherwise the
+        // first dt (launcher->game transition, ~50ms) can fall short of a
+        // low-fps movie's frame duration (12fps = 83ms), tick() runs no
+        // frame, and the first render submits an empty stage: GPU draws
+        // 0 vertices and the log looks like tessellation produced nothing.
+        let frame_ms = 1000.0 / player.frame_rate().max(0.001);
+        let mut last_frame = started - Duration::from_secs_f64(frame_ms / 1000.0);
         let mut window_start = started;
         let mut metrics = FrameMetrics::default();
         let mut input = InputState::new();
@@ -1072,7 +1078,13 @@ impl<'a> App<'a> {
             let frame_start = Instant::now();
             let elapsed_ms = frame_start.duration_since(last_frame).as_secs_f64() * 1000.0;
             last_frame = frame_start;
-            let dt_ms = elapsed_ms.min(MAX_TICK_MS);
+            // The primed first dt may exceed MAX_TICK_MS for very low fps
+            // movies; that is intentional so frame 1 runs before render 1.
+            let dt_ms = if metrics.ticks == 0 {
+                elapsed_ms.max(frame_ms)
+            } else {
+                elapsed_ms.min(MAX_TICK_MS)
+            };
 
             self.hid.scan_input();
             let held = self.hid.keys_held();
