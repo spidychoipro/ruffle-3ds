@@ -1004,7 +1004,7 @@ impl<'a> App<'a> {
                     8.0,
                     84.0,
                     12.0,
-                    "Touch: enter cursor mode / aim",
+                    "Touch: aim + press, release = click",
                     (190, 190, 190),
                 );
                 crate::ui_text::draw_text(
@@ -1012,7 +1012,7 @@ impl<'a> App<'a> {
                     8.0,
                     102.0,
                     13.0,
-                    "A or R: click / hold to drag",
+                    "A or R: click / hold to drag (stick aim)",
                     (235, 220, 120),
                 );
                 crate::ui_text::draw_text(
@@ -1142,14 +1142,21 @@ impl<'a> App<'a> {
             menu_was_held = menu_held;
             let (sx, sy) = self.hid.circlepad_position();
             let click_held = pointer_click(held);
+            // Latch press edges from keys_down(): a short tap/click that
+            // starts and ends between two host-loop samples is absent
+            // from keys_held(), so held-only sampling dropped it and
+            // Flash on(release) buttons never fired. A latched edge is
+            // presented as held for this sample; the next sample sees
+            // it released and emits the matching Up.
+            let touch_edge = down.contains(KeyPad::TOUCH);
+            let click_edge = pointer_click(down);
             let sample = Sample {
-                touch: held
-                    .contains(KeyPad::TOUCH)
+                touch: (held.contains(KeyPad::TOUCH) || touch_edge)
                     .then(|| self.hid.touch_position()),
                 stick: (f64::from(sx) / 156.0, -f64::from(sy) / 156.0),
-                click: click_held,
-                click_down: click_held && !input.last_click,
-                click_up: !click_held && input.last_click,
+                click: click_held || click_edge,
+                click_down: click_edge || (click_held && !input.last_click),
+                click_up: !click_held && !click_edge && input.last_click,
                 movement: down.contains(KeyPad::SELECT),
             };
             #[cfg(feature = "pointer-test")]
@@ -1173,7 +1180,7 @@ impl<'a> App<'a> {
                 }
             };
             let update = input.pointer.update(sample, elapsed_ms / 1000.0);
-            input.last_click = click_held;
+            input.last_click = sample.click;
             if update.mode_changed {
                 release_gamepad(&mut player, &mut input);
                 input.blocked_keys |= held;
@@ -1447,6 +1454,7 @@ impl<'a> App<'a> {
                     now.duration_since(started).as_secs_f64(),
                     memory_status(),
                 );
+                flush_log();
                 window_start = now;
                 metrics = FrameMetrics::default();
             }
@@ -1722,6 +1730,7 @@ fn send_pointer_event(player: &mut ruffle_core::Player, event: PointerEvent) {
     player.handle_event(event);
     if click {
         rlog!("pointer: event end frame={:?}", player.current_frame());
+        flush_log();
     }
     #[cfg(feature = "pointer-test")]
     rlog!("pointer-test: event end");
@@ -1770,14 +1779,26 @@ fn install_panic_hook() {
         );
     }));
 }
+static LOG_HANDLE: std::sync::OnceLock<Mutex<Option<std::io::BufWriter<fs::File>>>> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn flush_log() {
+    use std::io::Write;
+    if let Some(cell) = LOG_HANDLE.get() {
+        if let Ok(mut guard) = cell.lock() {
+            if let Some(f) = guard.as_mut() {
+                let _ = f.flush();
+            }
+        }
+    }
+}
+
 pub(crate) fn log_to_file(line: &str) {
     use std::io::Write;
     // Keep the handle open. Opening/appending/closing the SD file for
     // every line cost ~40ms per host loop in Azahar (elapsed 66ms vs
     // tick+render 27ms in the 고향만두 log), pacing the game loop by
     // filesystem HLE instead of by the movie schedule.
-    static LOG_HANDLE: std::sync::OnceLock<Mutex<Option<fs::File>>> =
-        std::sync::OnceLock::new();
     let cell = LOG_HANDLE.get_or_init(|| Mutex::new(None));
     if let Ok(mut guard) = cell.lock() {
         if guard.is_none() {
@@ -1785,11 +1806,14 @@ pub(crate) fn log_to_file(line: &str) {
                 .create(true)
                 .append(true)
                 .open(LOG_FILE)
-                .ok();
+                .ok()
+                .map(std::io::BufWriter::new);
         }
         if let Some(f) = guard.as_mut() {
+            // No flush per line: flushing to SD every heartbeat paced
+            // the game loop by filesystem HLE. flush_log() runs on
+            // the 1s window log, pointer clicks, and fatal paths.
             let _ = writeln!(f, "{line}");
-            let _ = f.flush();
         }
     }
 }
