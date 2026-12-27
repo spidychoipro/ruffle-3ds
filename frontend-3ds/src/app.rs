@@ -10,6 +10,8 @@ use ctru::console::Console;
 use ctru::os::MemRegion;
 use ctru::prelude::*;
 use ruffle_core::backend::locale::DeterministicLocaleBackend;
+use ruffle_core::backend::ui::FontDefinition;
+use ruffle_core::font::{DefaultFont, FontFileData};
 use ruffle_core::backend::log::LogBackend;
 use ruffle_core::events::{GamepadButton, KeyCode, MouseButton, PlayerEvent};
 use ruffle_core::tag_utils::SwfMovieData;
@@ -936,6 +938,7 @@ impl<'a> App<'a> {
             }
         }
         let player = builder.build();
+        register_device_font(&player);
 
         rlog!(
             "Parsed {} bytes; entering adaptive GPU/software rendering loop.",
@@ -1352,6 +1355,45 @@ impl<'a> App<'a> {
         }
         None
     }
+}
+
+/// Register the embedded Noto Sans KR as the device font (issue #26).
+///
+/// Without this, dynamic text whose font is not embedded in the SWF
+/// (`_sans`/`_serif`/`_typewriter`, or a named font such as Arial that the
+/// SWF does not embed) has no glyphs to draw and shows up blank.
+///
+/// Memory: the font file is already in the binary for the launcher UI
+/// (6,192,764 bytes). `FontFileData::new` takes the shared
+/// `&'static [u8]` from `ui_text::FONT_BYTES`, so registration adds no
+/// second copy and no heap copy of the file; only glyph outlines/atlas
+/// entries for characters actually drawn are allocated, per player.
+/// Registration runs once per SWF launch (not in the launcher), mirroring
+/// how upstream Ruffle registers its `default_font` fallback after
+/// `PlayerBuilder::build`. Bold/italic queries fall back to this regular
+/// face via the core library's compatible-font lookup, same as upstream's
+/// single-face default font.
+fn register_device_font(player: &Mutex<ruffle_core::Player>) {
+    const DEVICE_FONT_NAME: &str = "Noto Sans KR";
+    let mut player = player.lock().unwrap();
+    player.register_device_font(FontDefinition::FontFile {
+        name: DEVICE_FONT_NAME.into(),
+        is_bold: false,
+        is_italic: false,
+        data: FontFileData::new(crate::ui_text::FONT_BYTES),
+        index: 0,
+    });
+    for default_font in [
+        DefaultFont::Sans,
+        DefaultFont::Serif,
+        DefaultFont::Typewriter,
+        DefaultFont::JapaneseGothicMono,
+        DefaultFont::JapaneseGothic,
+        DefaultFont::JapaneseMincho,
+    ] {
+        player.set_default_font(default_font, vec![DEVICE_FONT_NAME.to_string()]);
+    }
+    rlog!("device font: registered embedded Noto Sans KR for dynamic text");
 }
 
 fn display_name(name: &str, max: usize) -> String {

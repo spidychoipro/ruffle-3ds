@@ -1,13 +1,18 @@
 use ab_glyph::{Font, FontRef, Glyph, PxScale, ScaleFont, point};
 use std::sync::OnceLock;
 
+/// Embedded UI font (Noto Sans KR Regular, 6,192,764 bytes).
+///
+/// This is the single copy of the font in the binary: the launcher UI reads it
+/// through [`font`] and `app.rs` registers the same `&'static [u8]` as the
+/// Ruffle device font, so device-font support adds no second 6 MB copy and no
+/// heap copy of the font file itself.
+pub const FONT_BYTES: &[u8] = include_bytes!("../assets/NotoSansKR-Regular.ttf");
+
 static FONT: OnceLock<FontRef<'static>> = OnceLock::new();
 
 fn font() -> &'static FontRef<'static> {
-    FONT.get_or_init(|| {
-        FontRef::try_from_slice(include_bytes!("../assets/NotoSansKR-Regular.ttf"))
-            .expect("embedded font")
-    })
+    FONT.get_or_init(|| FontRef::try_from_slice(FONT_BYTES).expect("embedded font"))
 }
 
 pub struct FbTarget<'a> {
