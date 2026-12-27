@@ -13,7 +13,7 @@ use ruffle_core::backend::locale::DeterministicLocaleBackend;
 use ruffle_core::backend::log::LogBackend;
 use ruffle_core::events::{GamepadButton, KeyCode, MouseButton, PlayerEvent};
 use ruffle_core::tag_utils::SwfMovieData;
-use ruffle_core::{FloatDuration, PlayerBuilder, TickMode};
+use ruffle_core::{FloatDuration, LoadBehavior, PlayerBuilder, TickMode};
 use ruffle_render::backend::ViewportDimensions;
 
 const SWF_DIR: &str = "/3ds/ruffle";
@@ -928,6 +928,14 @@ impl<'a> App<'a> {
             .with_viewport_dimensions(VIEW_W as u32, VIEW_H as u32, 1.0)
             .with_gamepad_button_mapping(gamepad_mapping())
             .with_tick_mode(TickMode::ConstantRate)
+            // The whole SWF is already read from SD into memory, so there
+            // is nothing to stream. Streaming preload spends a per-frame
+            // budget parsing tags inside run_frame(); on a slow host that
+            // inflates run_frame() timings, the core's max-frames-per-tick
+            // heuristic drops to 1, and the timeline advances at host
+            // loop rate instead of movie rate (intro clips loop in place
+            // while the main timeline crawls). Blocking preloads once.
+            .with_load_behavior(LoadBehavior::Blocking)
             .with_autoplay(true);
         match crate::audio::NdspAudioBackend::new() {
             Ok(audio) => {
@@ -1070,6 +1078,7 @@ impl<'a> App<'a> {
         player.handle_event(PlayerEvent::FocusGained);
         rlog!("input: held-at-launch keys seeded without synthetic press events");
         let mut logged_first_tick = false;
+        let mut renders_skipped_in_a_row = 0u32;
         let mut logged_first_render = false;
 
         loop {
@@ -1178,7 +1187,17 @@ impl<'a> App<'a> {
                 rlog!("click-watch: tick end frame={:?}", player.current_frame());
             }
             let render_start = Instant::now();
-            if player.needs_render() || pointer_dirty {
+            // Frame-skip when behind: tessellating/rendering is the most
+            // expensive part of the loop on this host. If a loop already
+            // took well over one movie frame, rendering every loop starves
+            // tick() and the timeline falls further behind real time, so
+            // short looping clips repeat while the main timeline barely
+            // moves. Skip up to two renders in a row (never for pointer
+            // feedback); the next render draws the latest frame.
+            let behind = elapsed_ms > frame_ms * 1.5;
+            let skip_render = behind && renders_skipped_in_a_row < 2 && !pointer_dirty;
+            if (player.needs_render() || pointer_dirty) && !skip_render {
+                renders_skipped_in_a_row = 0;
                 if watch {
                     rlog!("click-watch: render begin");
                 }
@@ -1194,6 +1213,9 @@ impl<'a> App<'a> {
                 if watch {
                     rlog!("click-watch: render end");
                 }
+            } else if player.needs_render() {
+                renders_skipped_in_a_row += 1;
+                metrics.renders_skipped += 1;
             }
             input.click_watch = input.click_watch.saturating_sub(1);
             metrics.render_ms += render_start.elapsed().as_secs_f64() * 1000.0;
@@ -1236,7 +1258,7 @@ impl<'a> App<'a> {
                 let frame_ms_target = 1000.0 / player.frame_rate().max(0.001);
                 let target_fps: f64 = (1000.0 / frame_ms_target).clamp(0.1, 120.0);
                 rlog!(
-                    "{:.1}s window: target {:.1}fps/{:.1}ms | {:.1} tick/s {:.1} render/s {:.1} display/s | tick {:.1}ms render {:.1}ms wait {:.1}ms | sim/real {:.2} | frames {:?}..{:?} | elapsed {:.1}s | mem {}",
+                    "{:.1}s window: target {:.1}fps/{:.1}ms | {:.1} tick/s {:.1} render/s {:.1} display/s | tick {:.1}ms render {:.1}ms wait {:.1}ms | sim/real {:.2} | frames {:?}..{:?} | skipped {} | elapsed {:.1}s | mem {}",
                     seconds,
                     target_fps,
                     frame_ms_target,
@@ -1249,6 +1271,7 @@ impl<'a> App<'a> {
                     metrics.simulated_ms / metrics.real_ms.max(1.0),
                     metrics.frame_min,
                     metrics.frame_max,
+                    metrics.renders_skipped,
                     now.duration_since(started).as_secs_f64(),
                     memory_status(),
                 );
@@ -1432,6 +1455,7 @@ struct FrameMetrics {
     frame_max: Option<u16>,
     ticks: u32,
     renders: u32,
+    renders_skipped: u32,
     simulated_ms: f64,
     tick_ms: f64,
     render_ms: f64,
